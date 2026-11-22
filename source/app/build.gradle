@@ -10,7 +10,7 @@ android {
         applicationId "com.jhf.jiehuafa"
         minSdk 24
         targetSdk 34
-        versionCode 20
+        versionCode 22
         versionName "1.0.2"
     }
 
