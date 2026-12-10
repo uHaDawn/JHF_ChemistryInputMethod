@@ -1,9 +1,16 @@
 # 接化发 · 化学输入法
 
-一款面向化学学习与写作场景的 Android 输入法。输入拼音就能打出化学式，上滑输入上下角标，长按取
-符号变体，全程离线运行、不申请网络权限。
+[![Version](https://img.shields.io/badge/version-1.1.0-blue)](https://github.com/uHaDawn/JHF_ChemistryInputMethod/releases)
+[![License](https://img.shields.io/github/license/uHaDawn/JHF_ChemistryInputMethod)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/uHaDawn/JHF_ChemistryInputMethod?logo=github&logoColor=white)](https://github.com/uHaDawn/JHF_ChemistryInputMethod/stargazers)
+[![Downloads](https://img.shields.io/github/downloads/uHaDawn/JHF_ChemistryInputMethod/total)](https://github.com/uHaDawn/JHF_ChemistryInputMethod/releases)
+[![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)](https://github.com/uHaDawn/JHF_ChemistryInputMethod)
+[![ABI](https://img.shields.io/badge/ABI-arm64--v8a-orange)](https://github.com/uHaDawn/JHF_ChemistryInputMethod)
 
-> **版本** 1.0.2　｜　**平台** Android 7.0 及以上
+一款面向化学学习与写作场景的 Android 输入法。输入拼音就能打出化学式，上滑输入上下角标，长按取
+符号变体，输入全程在本机完成，仅在打开项目网页时使用网络。
+
+> **版本** 1.1.0　｜　**平台** Android 7.0 及以上
 >
 > **设计制作** 哈潚　｜　**出品** HAGO 工作室
 >
@@ -19,7 +26,7 @@
 
 接化发是一款面向化学学习与写作场景的 Android 输入法。它在常规拼音键盘的基础上，把化学写作里最常打的三类内容直接放到键面上：化学式候选、上下角标与反应箭头、以及可离线配平的化学方程式。
 
-输入全程在本机完成，应用不申请网络权限，拼音匹配、词库与剪贴板历史都不会离开设备。
+输入全程在本机完成，拼音匹配、词库与剪贴板历史都不会离开设备；网络权限仅用于在应用内打开项目页面与许可证链接。
 
 **软件交流群1132293331**  GitHub仓库:[点击访问](https://github.com/uHaDawn/JHF_ChemistryInputMethod)
 
