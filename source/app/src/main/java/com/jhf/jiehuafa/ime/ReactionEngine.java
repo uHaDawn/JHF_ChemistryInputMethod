@@ -168,7 +168,8 @@ public final class ReactionEngine {
         return sb.toString();
     }
 
-    private void readAsset(Context ctx, String name, List<JSONObject> sink) {        try {
+    private void readAsset(Context ctx, String name, List<JSONObject> sink) {
+        try {
             InputStream is = ctx.getAssets().open(name);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
