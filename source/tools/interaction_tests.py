@@ -8,7 +8,6 @@
     python tools/interaction_tests.py [输出目录，默认 tests/current]
 坐标基于 Medium_Phone (1080x2400 @420dpi) 实测校准。
 """
-import io
 import os
 import subprocess
 import sys
@@ -17,7 +16,7 @@ import time
 import numpy as np
 from PIL import Image
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 
 def _find_adb():
     """ADB 环境变量优先，其次 ANDROID_SDK_ROOT / ANDROID_HOME，最后用 PATH 上的 adb。"""

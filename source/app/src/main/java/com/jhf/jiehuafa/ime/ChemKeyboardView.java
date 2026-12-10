@@ -41,7 +41,6 @@ import android.view.WindowManager;
 import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
 import android.widget.LinearLayout;
-import android.widget.OverScroller;
 import android.widget.PopupWindow;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -223,7 +222,11 @@ import java.util.List;
  *              行距 16/18、左右 13 / 上 10 / 下 28，全部按 fsTab = 全宽/1210 等比；
  *              普通模式「123」改为平板合并页（PAGE_TAB_NUM）：左分类卡 + 3×3 符号 + 空格
  *              + 运算符卡 + 三列数字 + 删除/回车，四分类复用普通符号页数据；
- *              平板专用页用全宽内容区（上限 1600dp），其余页仍限宽 640dp 居中。
+ *              平板专用页用全宽内容区（上限 1600dp），其余页限宽 640dp 居中。
+ *   2026-12-08 反应栏横向滑动去掉 OverScroller 的硬边界，改为 KineticScroll
+ *              （越界阻力 -expm1(-0.55·d/viewport)、0.998/ms 指数惯性、临界阻尼弹簧 ω=√150）：
+ *              拖到两端可继续拉出并越拉越沉，松手回弹；惯性撞边界时把越界量交给弹簧，
+ *              弹簧越过边界时把速度还给内容继续惯性；配平态方程式同样参与回弹并加裁剪。
  */
 public class ChemKeyboardView extends View {
 
@@ -704,7 +707,6 @@ public class ChemKeyboardView extends View {
         bubbleText.setTextAlign(Paint.Align.CENTER);
         bubbleText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         setLongClickable(false);
-        reactScroller = new OverScroller(ctx);
         reactTouchSlop = (int) (6 * d);
         buildPages();
         applyThemeColors();
@@ -2200,9 +2202,22 @@ public class ChemKeyboardView extends View {
     private final List<RectF> reactChipDel = new ArrayList<>();
     /* 2026-11-08 反应栏横向滑动：交互与候选栏一致（拖动 + 惯性 + 点击判定在抬起时） */
     private float reactScrollX = 0f, reactMaxScroll = 0f;
-    private float reactDownX, reactDownY, reactDownScroll;
+    private float reactDownX, reactDownY, reactLastX;
     private boolean reactDragCandidate = false, reactDragging = false;
-    private OverScroller reactScroller;
+    /** 2026-12-08 越界回弹 + 指数惯性（替换 OverScroller.fling 的硬边界）。 */
+    private final KineticScroll reactKinetic = new KineticScroll();
+    private boolean reactFramePosted = false;
+    private final Runnable reactFrame = new Runnable() {
+        @Override
+        public void run() {
+            reactFramePosted = false;
+            if (!reactKinetic.isActive()) return;
+            reactKinetic.step(System.nanoTime());
+            reactScrollX = reactKinetic.visualScroll();
+            invalidateReactionBar();
+            if (reactKinetic.isActive()) postReactionFrame();
+        }
+    };
     private VelocityTracker reactVelocity;
     private int reactTouchSlop;
     /** 配平态反应栏横向比例单位（402 设计宽等比，且不超过 fs）与配平前快照。 */
@@ -2486,11 +2501,13 @@ public class ChemKeyboardView extends View {
 
         // 可滚动内容宽度按目标布局计算（不计动画偏移，避免动画期间可滑范围抖动）
         float contentEnd = slotTargetX + slotW + gapX + addW;
-        reactMaxScroll = Math.max(0f, contentEnd + reactScrollX + padH - w);
-        // 只在静止时收敛越界值：拖动 / 惯性期间由 clampReactScroll 收口，
+        reactMaxScroll = Math.max(0f, contentEnd + reactKinetic.pos() + padH - w);
+        reactKinetic.setViewport(w);
+        reactKinetic.setMaxScroll(reactMaxScroll);
+        // 只在静止时收敛越界值：拖动 / 惯性 / 回弹期间由 KineticScroll 接管，
         // 绘制阶段反写 scrollX 会与手势算出的位置来回打架，表现为滑动抽搐
-        if (!reactDragging && reactScroller.isFinished()) {
-            reactScrollX = clampReactScroll(reactScrollX);
+        if (!reactDragging && !reactKinetic.isActive()) {
+            reactScrollX = clampReactScroll(reactKinetic.pos());
         }
         c.restore();
     }
@@ -2526,11 +2543,17 @@ public class ChemKeyboardView extends View {
 
         float startX = 8f * u;
         reactMaxScroll = Math.max(0f, startX + total + 8f * u - w);
-        if (!reactDragging && reactScroller.isFinished()) {
-            reactScrollX = clampReactScroll(reactScrollX);
+        reactKinetic.setViewport(w);
+        reactKinetic.setMaxScroll(reactMaxScroll);
+        if (!reactDragging && !reactKinetic.isActive()) {
+            reactScrollX = clampReactScroll(reactKinetic.pos());
         }
         float sx = startX - reactScrollX;
         float rowTop = 6f * fsV, rowH = 44f * fsV, rowCy = rowTop + rowH / 2f;
+
+        // 越界拉伸时内容整体推出边界，裁剪到反应栏内，避免画到键盘其他区域
+        c.save();
+        c.clipRect(0f, rowTop - 2f * fsV, w, rowTop + rowH + 2f * fsV);
 
         rect.set(sx, rowTop, sx + lw, rowTop + rowH);
         reactChipPaint.setColor(blockBg);
@@ -2555,6 +2578,7 @@ public class ChemKeyboardView extends View {
                 rowCy - (fm.ascent + fm.descent) / 2f, textPaint);
         // 键帽文字按 CENTER 绘制：配平态绘制完必须复位，否则后续所有键帽右移
         textPaint.setTextAlign(Paint.Align.CENTER);
+        c.restore();
     }
 
     /** 系数与化学式之间补空格（2Na → 2 Na），只处理 ASCII 数字，避免误伤下标。 */
@@ -2581,9 +2605,10 @@ public class ChemKeyboardView extends View {
     private void resetReactScroll() {
         reactScrollX = 0f;
         reactMaxScroll = 0f;
-        reactDownScroll = 0f;
         reactDragging = false;
-        if (reactScroller != null) reactScroller.forceFinished(true);
+        reactKinetic.reset();
+        removeCallbacks(reactFrame);
+        reactFramePosted = false;
     }
 
     /** 只重绘反应栏区域：横向滑动时不必整键盘重绘，避免掉帧带来的抽搐感。 */
@@ -2592,12 +2617,19 @@ public class ChemKeyboardView extends View {
         invalidate(0, 0, getWidth(), (int) Math.ceil(bottom));
     }
 
+    /** 自驱一帧：越界回弹与惯性都走 KineticScroll，不再依赖 OverScroller + computeScroll。 */
+    private void postReactionFrame() {
+        if (reactFramePosted) return;
+        reactFramePosted = true;
+        postOnAnimation(reactFrame);
+    }
+
     @Override
-    public void computeScroll() {
-        if (reactScroller != null && reactScroller.computeScrollOffset()) {
-            reactScrollX = clampReactScroll(reactScroller.getCurrX());
-            invalidateReactionBar();
-        }
+    protected void onDetachedFromWindow() {
+        removeCallbacks(reactFrame);
+        reactFramePosted = false;
+        reactKinetic.stop();
+        super.onDetachedFromWindow();
     }
 
     /** 反应栏点击结算：芯片内叉号删除 / 蓝色加号确认；连接加号不参与任何命中。 */
@@ -3528,11 +3560,9 @@ public class ChemKeyboardView extends View {
                     reactDownX = e.getX();
                     reactDownY = e.getY();
                     // 惯性未停时先按当前帧位置落点再终止，否则 scrollX 仍是旧值，按住瞬间内容会回跳
-                    if (reactScroller != null && !reactScroller.isFinished()) {
-                        reactScrollX = clampReactScroll(reactScroller.getCurrX());
-                        reactScroller.forceFinished(true);
-                    }
-                    reactDownScroll = reactScrollX;
+                    reactKinetic.stop();
+                    reactScrollX = reactKinetic.visualScroll();
+                    reactKinetic.setViewport(getWidth());
                     if (reactVelocity == null) reactVelocity = VelocityTracker.obtain();
                     else reactVelocity.clear();
                     reactVelocity.addMovement(e);
@@ -3628,12 +3658,15 @@ public class ChemKeyboardView extends View {
                         if (Math.abs(dx) >= reactTouchSlop && Math.abs(dx) > Math.abs(dy)
                                 && reactMaxScroll > 0f) {
                             reactDragging = true;
+                            reactKinetic.begin();
+                            // 扣掉触发阈值再跟手：从越过 slop 的位置起算增量
+                            reactLastX = reactDownX + Math.signum(dx) * reactTouchSlop;
                         }
                     }
                     if (reactDragging) {
-                        // 扣掉触发阈值再跟手：内容从原位平滑起步，不做越过 slop 时的突跳
-                        float effectiveDx = dx - Math.signum(dx) * reactTouchSlop;
-                        reactScrollX = clampReactScroll(reactDownScroll - effectiveDx);
+                        reactKinetic.drag(e.getX() - reactLastX);
+                        reactLastX = e.getX();
+                        reactScrollX = reactKinetic.visualScroll();
                         invalidateReactionBar();
                     }
                     return true;
@@ -3697,12 +3730,10 @@ public class ChemKeyboardView extends View {
                         float vx = reactVelocity.getXVelocity();
                         reactVelocity.recycle();
                         reactVelocity = null;
-                        reactScrollX = clampReactScroll(reactScrollX);
-                        // 松手速度过小不启动惯性：手指微抖不再让内容来回滑（静止更稳）
-                        if (Math.abs(vx) >= reactTouchSlop * 20f) {
-                            reactScroller.fling((int) reactScrollX, 0, (int) -vx, 0,
-                                    0, (int) Math.max(0f, reactMaxScroll), 0, 0);
-                        }
+                        reactScrollX = reactKinetic.visualScroll();
+                        // 松手交给 KineticScroll：撞边界自动转回弹，回弹过界再把速度还给内容
+                        reactKinetic.release(-vx);
+                        postReactionFrame();
                         invalidateReactionBar();
                     }
                     return true;
@@ -3739,6 +3770,13 @@ public class ChemKeyboardView extends View {
                     if (reactVelocity != null) {
                         reactVelocity.recycle();
                         reactVelocity = null;
+                    }
+                    // 取消手势：有越界就把内容弹回边界
+                    reactKinetic.settle();
+                    if (reactKinetic.isActive()) {
+                        postReactionFrame();
+                    } else {
+                        reactScrollX = reactKinetic.visualScroll();
                     }
                 }
                 handler.removeCallbacks(longPressRunnable);
@@ -3784,7 +3822,14 @@ public class ChemKeyboardView extends View {
                 reactVelocity.recycle();
                 reactVelocity = null;
             }
-            if (!dragged) handleReactionBarTap(x, y);
+            if (!dragged) {
+                handleReactionBarTap(x, y);
+            } else {
+                // 拖动后被另一根手指抢先结算：按无速度松手，越界照样弹回
+                reactKinetic.settle();
+                if (reactKinetic.isActive()) postReactionFrame();
+                else reactScrollX = reactKinetic.visualScroll();
+            }
             return;
         }
         if (modePopupOpen || modePopupPressed >= 0) {

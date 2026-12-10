@@ -38,6 +38,11 @@ import android.text.SpannableStringBuilder;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowInsets;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -148,6 +153,12 @@ import java.util.List;
  *   2026-11-07 应用内图标圆角改为 G2 连续曲率（SmoothCorners，移植 Capsule）：
  *              drawable-nodpi 图标按 SmoothCorners 重新生成 alpha 遮罩，
  *              描边改用 SmoothDrawable 走同一条 G2 路径；描边色浅色 #E7E7E7、深色 #242424。
+ *   2026-12-08 工具链与系统栏升级：compileSdk/targetSdk 36、Java 17、AGP 8.13.2；
+ *              系统栏改走 UiStyle（WindowInsetsController），API 35+ 由 wrap 背景铺满并自行让出
+ *              状态栏/导航栏高度；返回键改用 OnBackInvokedCallback；动态广播显式 NOT_EXPORTED。
+ *              返回预览：浮层打开时注册 OnBackAnimationCallback，浮层跟手滑出、松手再关闭；
+ *              操作引导面板同样纳入返回预览，返回优先收起引导；
+ *              浮层全部关闭后注销回调，把页面返回交还系统播放原生预测性返回动画。
  */
 public class MainActivity extends Activity {
 
@@ -228,6 +239,12 @@ public class MainActivity extends Activity {
     private SwitchView roundHapticSwitch;
     /** 圆润首页「键盘试用输入框」卡（378×48 圆角30，点击唤起系统输入法）。 */
     private FrameLayout roundTrialCard;
+    /** API 33+ 的返回回调持有者（低版本为 null）。 */
+    private Object backCallback;
+    /** 当前是否注册了带手势进度的动画回调（API 34+ 且浮层打开时）。 */
+    private boolean backAnimated;
+    /** 返回预览期间跟手的浮层面板。 */
+    private View backPreviewPanel;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -244,7 +261,15 @@ public class MainActivity extends Activity {
                     if (ChemKeyboardView.THEME_AUTO.equals(themeId)) restyleAll();
                 }
             };
-            registerReceiver(wallpaperReceiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
+            // Android 13+ 动态注册必须显式声明导出标记；壁纸广播属于系统保护广播，
+            // 用 NOT_EXPORTED 仍能正常接收，同时避免以后新增非系统广播时崩溃（2026-12-08）
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(wallpaperReceiver,
+                        new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED), Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(wallpaperReceiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
+            }
+            setupBackCallback();
         } catch (Throwable e) {
             ErrorActivity.launch(this, e);
         }
@@ -605,17 +630,33 @@ public class MainActivity extends Activity {
         wrap.addView(guide, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         addTrialInput(wrap);
+        applyEdgeToEdgeInsets();
         setContentView(wrap);
         restyleAll();
     }
 
+    /**
+     * targetSdk 36 在 Android 15+ 强制 edge-to-edge（2026-12-08）：
+     * 页面铺满全屏后自行让出状态栏与导航栏高度，系统栏区域由 wrap 背景色铺满，视觉与旧版一致；
+     * Android 14 及以下仍由系统自动 inset，保持原样。
+     */
+    private void applyEdgeToEdgeInsets() {
+        if (Build.VERSION.SDK_INT < 35) return;
+        wrap.setBackgroundColor(cBg);
+        wrap.setOnApplyWindowInsetsListener((v, insets) -> {
+            int top = insets.getInsets(WindowInsets.Type.statusBars()).top;
+            int bottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
+            scroll.setPadding(0, top, 0, bottom);
+            scroll.setClipToPadding(false);
+            return insets;
+        });
+        wrap.requestApplyInsets();
+    }
+
     /** 取安装包版本号（关于软件行右侧、关于页都用实际版本，避免写死）。 */
     private String appVersion() {
-        try {
-            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-            if (v != null && !v.isEmpty()) return v;
-        } catch (Throwable ignored) {
-        }
+        String v = UiStyle.appVersion(this);
+        if (v != null && !v.isEmpty()) return v;
         return "0.0.1";
     }
 
@@ -662,6 +703,25 @@ public class MainActivity extends Activity {
     }
 
     // ---------- 主题选择浮层（设计稿 1f61f7d2：弹窗式 + 背景模糊） ----------
+
+    /**
+     * 弹出浮层尺寸（2026-12-08）：手机保持贴在值框右侧的小气泡；
+     * 平板 / 宽屏限宽 360dp 并水平居中，不再贴着屏幕右缘。
+     */
+    private void applyPickerMetrics(FrameLayout.LayoutParams lp, int phoneWidth, int phoneRightMargin) {
+        if (isTabletDevice()) {
+            lp.width = Math.min(dp(360),
+                    getResources().getDisplayMetrics().widthPixels - dp(32));
+            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            lp.leftMargin = 0;
+            lp.rightMargin = 0;
+        } else {
+            lp.width = dp(phoneWidth);
+            lp.gravity = Gravity.TOP | Gravity.RIGHT;
+            lp.leftMargin = 0;
+            lp.rightMargin = dp(phoneRightMargin);
+        }
+    }
 
     private void buildThemePicker() {
         pickerLayer = new FrameLayout(this);
@@ -733,6 +793,7 @@ public class MainActivity extends Activity {
                 dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
         panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
         panelLp.setMargins(0, 0, dp(11), 0);
+        applyPickerMetrics(panelLp, 168, 11);
         pickerLayer.addView(pickerPanel, panelLp);
     }
 
@@ -752,6 +813,7 @@ public class MainActivity extends Activity {
         themeBar.getLocationInWindow(bar);
         wrap.getLocationInWindow(w);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pickerPanel.getLayoutParams();
+        applyPickerMetrics(lp, 168, 11);
         lp.topMargin = Math.max(0, bar[1] - w[1]);
         pickerLayer.removeAllViews();
 
@@ -841,6 +903,7 @@ public class MainActivity extends Activity {
                 dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
         panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
         panelLp.setMargins(0, 0, dp(11), 0);
+        applyPickerMetrics(panelLp, 168, 11);
         kbPickerLayer.addView(kbPickerPanel, panelLp);
     }
 
@@ -860,6 +923,7 @@ public class MainActivity extends Activity {
         kbLayoutCard.getLocationInWindow(card);
         wrap.getLocationInWindow(w);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) kbPickerPanel.getLayoutParams();
+        applyPickerMetrics(lp, 168, 11);
         lp.topMargin = Math.max(0, card[1] - w[1]);
         kbPickerLayer.removeAllViews();
 
@@ -969,6 +1033,7 @@ public class MainActivity extends Activity {
                 dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
         panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
         panelLp.setMargins(0, 0, dp(11), 0);
+        applyPickerMetrics(panelLp, 168, 11);
         modePickerLayer.addView(modePickerPanel, panelLp);
     }
 
@@ -989,10 +1054,9 @@ public class MainActivity extends Activity {
         anchor.getLocationInWindow(card);
         wrap.getLocationInWindow(w);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) modePickerPanel.getLayoutParams();
+        // 设计稿 131-4550：手机宽 163、右距 15；平板按同一方法限宽居中
+        applyPickerMetrics(lp, 163, 15);
         lp.topMargin = Math.max(0, card[1] - w[1] - dp(15));
-        // 设计稿 131-4550：宽163、右距15
-        lp.width = dp(163);
-        lp.rightMargin = dp(15);
         modePickerLayer.removeAllViews();
 
         ImageView backdrop = new ImageView(this);
@@ -1215,7 +1279,9 @@ public class MainActivity extends Activity {
         if (scroll != null) scroll.setBackgroundColor(cBg);
 
         // 状态栏与页面背景同色（原来用主题深色，顶部一条青/红条很割裂）
-        getWindow().setStatusBarColor(cBg);
+        // 2026-12-08：API 35+ 配色 API 失效，改由 wrap 背景铺满，低版本仍按原样上色
+        UiStyle.setSystemBarColors(getWindow(), cBg, cBg);
+        if (wrap != null && Build.VERSION.SDK_INT >= 35) wrap.setBackgroundColor(cBg);
         applyStatusBarIcons();
         // 导航栏同样跟随页面底色（2026-11-01 沉浸式），避免底部出现系统黑条
         applyNavigationBar();
@@ -1327,14 +1393,10 @@ public class MainActivity extends Activity {
         if (guide != null) guide.refresh(themeId, darkMode);
     }
 
-    /** 浅色背景用深色状态栏图标，深色背景用浅色图标。 */
+    /** 浅色背景用深色状态栏图标，深色背景用浅色图标（2026-12-08 改走 UiStyle/WindowInsetsController）。 */
     private void applyStatusBarIcons() {
         try {
-            View decor = getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            if (darkMode) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            else flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            decor.setSystemUiVisibility(flags);
+            UiStyle.setSystemBarIcons(getWindow(), !darkMode, !darkMode);
         } catch (Throwable ignored) {
         }
     }
@@ -1345,14 +1407,9 @@ public class MainActivity extends Activity {
      */
     private void applyNavigationBar() {
         try {
-            getWindow().setNavigationBarColor(cBg);
-            if (Build.VERSION.SDK_INT >= 28) getWindow().setNavigationBarDividerColor(cBg);
-            if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
-            View decor = getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            if (darkMode) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            else flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(flags);
+            // API 35+ 已废弃系统栏配色，改由 wrap 背景铺满系统栏区域（见 buildOverlays 的 inset 处理）
+            UiStyle.setSystemBarColors(getWindow(), cBg, cBg);
+            UiStyle.setSystemBarIcons(getWindow(), !darkMode, !darkMode);
         } catch (Throwable ignored) {
         }
     }
@@ -1364,27 +1421,23 @@ public class MainActivity extends Activity {
     private void dimSystemBars() {
         try {
             int dim = blendColor(cBg, 0xFF000000, 0.5f);
-            getWindow().setStatusBarColor(dim);
-            getWindow().setNavigationBarColor(dim);
-            if (Build.VERSION.SDK_INT >= 28) getWindow().setNavigationBarDividerColor(dim);
-            if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
-            View decor = getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-            flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(flags);
+            // API 35+ 配色无效：浮层遮罩本身铺满全屏，状态栏区域会随遮罩一起压暗，这里只切图标为白色
+            UiStyle.setSystemBarColors(getWindow(), dim, dim);
+            UiStyle.setSystemBarIcons(getWindow(), false, false);
         } catch (Throwable ignored) {
         }
+        refreshBackCallback();
     }
 
     /** 浮层全部关闭后恢复沉浸式系统栏。 */
     private void restoreSystemBars() {
         try {
-            getWindow().setStatusBarColor(cBg);
+            UiStyle.setSystemBarColors(getWindow(), cBg, cBg);
         } catch (Throwable ignored) {
         }
         applyStatusBarIcons();
         applyNavigationBar();
+        refreshBackCallback();
     }
 
     /** 两个不透明颜色按 k (0..1) 混合。 */
@@ -1474,8 +1527,117 @@ public class MainActivity extends Activity {
         if (hasFocus) refreshGuide();
     }
 
+    /**
+     * 返回键（2026-12-08）：API 33+ 改走 OnBackInvokedCallback，低版本仍由 onBackPressed 承接。
+     * 统一入口 handleBack()：有浮层先关浮层，没有浮层再退出页面。
+     */
     @Override
     public void onBackPressed() {
+        handleBack();
+    }
+
+    private void setupBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        refreshBackCallback();
+    }
+
+    /**
+     * 返回回调策略（2026-12-08）：浮层/引导打开时注册动画回调做跟手预览；
+     * 全部关闭后直接注销，不注册任何回调，把返回交还系统，由系统播放原生页面退出预览。
+     */
+    private void refreshBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        boolean hasTarget = hasBackPreviewTarget();
+        if (!hasTarget) {
+            if (backCallback != null) {
+                getOnBackInvokedDispatcher()
+                        .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
+                backCallback = null;
+                backAnimated = false;
+            }
+            return;
+        }
+        if (backCallback != null) {
+            if (backAnimated == (Build.VERSION.SDK_INT >= 34)) return;
+            getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
+            backCallback = null;
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            OnBackAnimationCallback cb = new OnBackAnimationCallback() {
+                @Override public void onBackStarted(BackEvent backEvent) { beginBackPreview(); }
+                @Override public void onBackProgressed(BackEvent backEvent) {
+                    updateBackPreview(backEvent.getProgress());
+                }
+                @Override public void onBackCancelled() { cancelBackPreview(); }
+                @Override public void onBackInvoked() { finishBackPreview(); }
+            };
+            backCallback = cb;
+            backAnimated = true;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        } else {
+            OnBackInvokedCallback cb = this::handleBack;
+            backCallback = cb;
+            backAnimated = false;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        }
+    }
+
+    private boolean hasBackPreviewTarget() {
+        return (guide != null && guide.getVisibility() == View.VISIBLE)
+                || (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE)
+                || (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE)
+                || (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE);
+    }
+
+    private void beginBackPreview() {
+        backPreviewPanel = null;
+        if (guide != null && guide.getVisibility() == View.VISIBLE) {
+            backPreviewPanel = guide;
+        } else if (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE) {
+            backPreviewPanel = pickerPanel;
+        } else if (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE) {
+            backPreviewPanel = kbPickerPanel;
+        } else if (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE) {
+            backPreviewPanel = modePickerPanel;
+        }
+        if (backPreviewPanel != null) backPreviewPanel.animate().cancel();
+    }
+
+    private void updateBackPreview(float progress) {
+        if (backPreviewPanel == null) return;
+        float p = Math.max(0f, Math.min(1f, progress));
+        backPreviewPanel.setTranslationY(dp(48) * p);
+        backPreviewPanel.setAlpha(1f - 0.45f * p);
+    }
+
+    private void cancelBackPreview() {
+        View panel = backPreviewPanel;
+        backPreviewPanel = null;
+        if (panel == null) return;
+        panel.animate().translationY(0f).alpha(1f)
+                .setDuration(220).setInterpolator(UiBlur.EASE_OUT).start();
+    }
+
+    private void finishBackPreview() {
+        View panel = backPreviewPanel;
+        backPreviewPanel = null;
+        if (panel != null) {
+            // 先复位，避免 close 动画从手势位置起跳
+            panel.setTranslationY(0f);
+            panel.setAlpha(1f);
+        }
+        handleBack();
+    }
+
+    private void handleBack() {
+        // 操作引导盖在最上层，返回先收起引导，再处理浮层与页面（2026-12-08）
+        if (guide != null && guide.getVisibility() == View.VISIBLE) {
+            guide.hide();
+            return;
+        }
         if (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE) {
             hideThemePicker();
             return;
@@ -1488,7 +1650,7 @@ public class MainActivity extends Activity {
             hideModePicker();
             return;
         }
-        super.onBackPressed();
+        finish();
     }
 
     /** 未启用 / 未切换到本输入法时自动弹出操作引导（已就绪则不再打扰）。 */

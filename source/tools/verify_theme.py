@@ -8,14 +8,13 @@
 用法：
     python tools/verify_theme.py [基线目录，默认 tests/golden]
 """
-import io
 import os
 import sys
 
 import numpy as np
 from PIL import Image
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 
 ACCENT = {
     "agbr": (231, 196, 0),      # #E7C400

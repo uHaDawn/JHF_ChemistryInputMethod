@@ -8,14 +8,13 @@
 原理：分类 tab 选中态为主题色填充，未选中为白底；在每项中心取样一条横带，
 统计主题色像素占比，占比最高者即为当前高亮项。
 """
-import io
 import os
 import sys
 
 import numpy as np
 from PIL import Image
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 
 # 与 ChemKeyboardView 的 tabW/tabGap 及 IME 窗口布局对应（1080x2400 @420dpi）
 # 分类栏是一张卡片，5 项在卡内均分（无间隙），底边与右侧功能行底边对齐

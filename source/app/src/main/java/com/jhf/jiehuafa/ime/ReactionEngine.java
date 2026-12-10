@@ -121,8 +121,9 @@ public final class ReactionEngine {
         for (JSONObject o : raw) {
             try {
                 Reaction r = new Reaction(o);
-                // 同 key + 同方程式视为重复，避免同一反应弹两次选择框
-                String dedup = reactantKey(r.reactants) + "\n" + r.equation;
+                // 同 key + 同产物视为重复：反应物/产物顺序不同（穷举生成的对称条目）
+                // 不会再弹两次；不同条件的反应产物不同，仍各自保留。
+                String dedup = reactantKey(r.reactants) + "\n" + productKey(r.products);
                 if (!seen.add(dedup)) continue;
                 String key = reactantKey(r.reactants);
                 List<Reaction> list = index.get(key);
@@ -155,8 +156,19 @@ public final class ReactionEngine {
         loaded = true;
     }
 
-    private void readAsset(Context ctx, String name, List<JSONObject> sink) {
-        try {
+    /** 产物集合归一化：排序后用 | 连接，用于忽略输入顺序的去重。 */
+    private static String productKey(List<String> products) {
+        List<String> copy = new ArrayList<>(products);
+        Collections.sort(copy);
+        StringBuilder sb = new StringBuilder();
+        for (String s : copy) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    private void readAsset(Context ctx, String name, List<JSONObject> sink) {        try {
             InputStream is = ctx.getAssets().open(name);
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];

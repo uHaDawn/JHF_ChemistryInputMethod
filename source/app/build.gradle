@@ -4,25 +4,35 @@ plugins {
 
 android {
     namespace 'com.jhf.jiehuafa'
-    compileSdk 34
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.jhf.jiehuafa"
         minSdk 24
-        targetSdk 34
-        versionCode 22
-        versionName "1.0.2"
+        targetSdk 36
+        versionCode 23
+        versionName "1.1.0"
     }
 
     buildTypes {
         release {
-            minifyEnabled false
+            // 2026-12-08：开启 R8 代码压缩与资源裁剪，减小交付包体积
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_11
-        targetCompatibility JavaVersion.VERSION_11
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // 与 AndroidManifest 的 extractNativeLibs="true" 保持一致，消除 AGP 打包警告
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 

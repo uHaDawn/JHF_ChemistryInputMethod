@@ -259,6 +259,13 @@ PRECIPITATES = {
     "MnS", "MnCO3", "Mn(OH)2", "NiS", "CoS", "Cr(OH)3",
     "Ni(OH)2", "Co(OH)2", "Cd(OH)2", "NiCO3", "CoCO3", "CdCO3",
     "H2SiO3", "H4SiO4", "BaSO4", "SrSO4", "SrCO3", "BaHPO4",
+    # 2026-12-10 复核补充：氟化物 / 溴化铅 / 重金属磷酸盐与亚硫酸盐 / 亚锡
+    "BaF2", "PbF2", "MgF2", "AlF3", "PbBr2",
+    "Cu3(PO4)2", "Pb3(PO4)2", "Mn3(PO4)2", "Ni3(PO4)2", "Co3(PO4)2",
+    "Cd3(PO4)2", "Sn3(PO4)2",
+    "CuSO3", "ZnSO3", "FeSO3", "MnSO3", "NiSO3", "CoSO3", "CdSO3",
+    "PbSO3", "SnSO3", "Ag2SO3",
+    "Sn(OH)2", "Sn(OH)4", "SnCO3",
 }
 
 # 难溶但通常写作分子的弱酸（不拆）

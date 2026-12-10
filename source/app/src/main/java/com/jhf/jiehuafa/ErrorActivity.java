@@ -18,6 +18,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.widget.LinearLayout;
@@ -82,7 +83,11 @@ public class ErrorActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(0xFFC62828);
-        root.setPadding((int) (20 * d), (int) (24 * d), (int) (20 * d), (int) (16 * d));
+        // 2026-12-08 targetSdk 36 强制 edge-to-edge：崩溃页自行让出系统栏，避免标题被状态栏压住
+        int extraTop = Build.VERSION.SDK_INT >= 35 ? UiStyle.statusBarHeight(this) : 0;
+        int extraBottom = Build.VERSION.SDK_INT >= 35 ? UiStyle.navigationBarHeight(this) : 0;
+        root.setPadding((int) (20 * d), (int) (24 * d) + extraTop,
+                (int) (20 * d), (int) (16 * d) + extraBottom);
         setContentView(root);
 
         TextView title = new TextView(this);

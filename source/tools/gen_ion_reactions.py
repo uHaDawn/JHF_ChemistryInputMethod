@@ -95,10 +95,12 @@ def product_marks(entry):
     """产物分子 → ↑↓ 标记（只对未拆分的分子生效）。"""
     marks = {}
     n_r = len(entry["reactants"])
+    # 中学约定：反应物里已有气体时，生成的气体不再标 ↑
+    has_gas_reactant = any(f in ir.GAS_SPECIES for f in entry["reactants"])
     for i, p in enumerate(entry["products"]):
         idx = n_r + i
         m = ""
-        if idx < len(entry["gas"]) and entry["gas"][idx]:
+        if idx < len(entry["gas"]) and entry["gas"][idx] and not has_gas_reactant:
             m += "↑"
         if idx < len(entry["precip"]) and entry["precip"][idx]:
             m += "↓"
@@ -191,6 +193,15 @@ def pretty_equation(eq, notes=None):
     return conv(left.strip(), True) + sep + conv(right.strip())
 
 
+def strip_gas_marks(text):
+    """去掉等号/可逆符号右侧的 ↑（反应物本身已有气体时使用）。"""
+    for sep in ("=", "⇌"):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            return left + sep + right.replace("↑", "")
+    return text
+
+
 def build_ionic_only(entry):
     """纯离子条目：equation 即净离子式，补完整化学方程式。"""
     r = entry["reactants"]
@@ -245,6 +256,12 @@ def main():
             mol = entry["equation"]
             kind = "molecular_derived"
             stats["molecular_derived"] += 1
+
+        # 反应物本身已有气体时，离子式同样不标产物 ↑（拆分后 HCl 等信息会丢失，按原始反应物判断）
+        if any(f in ir.GAS_SPECIES for f in r):
+            mol = strip_gas_marks(mol)
+            full = strip_gas_marks(full)
+            net = strip_gas_marks(net)
 
         out.append({
             "id": "%s#%d" % (ir.sort_key(r), idx),

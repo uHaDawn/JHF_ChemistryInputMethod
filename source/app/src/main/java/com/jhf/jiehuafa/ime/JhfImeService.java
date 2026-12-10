@@ -249,6 +249,8 @@ import java.util.regex.Pattern;
  *   2026-11-09 剪切板面板对齐新配色与键盘高度：面板底色 浅 #E0E0E0 / 深 #252525，
  *              条目按字符键配色（浅 #FFFFFF + 下描边黑 20%，深 #606060 + 下描边纯黑）；
  *              高度改为直接取键盘实际高度，去掉 240dp 下限（键盘调节收窄 / 浮窗紧凑时不再偏高）。
+ *   2026-12-08 targetSdk 36 适配：键盘窗口导航栏配色改走 UiStyle，图标明暗走 WindowInsetsController；
+ *              壁纸广播动态注册显式声明 NOT_EXPORTED。
  */
 public class JhfImeService extends InputMethodService implements ChemKeyboardView.Listener {
 
@@ -430,7 +432,14 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                 }
             }
         };
-        registerReceiver(wallpaperReceiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
+        // Android 13+ 动态注册必须显式声明导出标记（2026-12-08）：壁纸广播是系统保护广播，
+        // NOT_EXPORTED 仍可接收，同时避免以后新增非系统广播时抛 SecurityException
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(wallpaperReceiver,
+                    new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED), Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(wallpaperReceiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
+        }
         // 设置页改动「键盘布局」后立即生效：输入法进程会常驻，光靠下次重建输入视图不会刷新
         prefs = getSharedPreferences("jhf_settings", Context.MODE_PRIVATE);
         prefListener = (sp, key) -> {
@@ -1918,14 +1927,9 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             Window win = dlg == null ? null : dlg.getWindow();
             if (win == null) return;
             int bg = darkMode ? 0xFF252525 : 0xFFE0E0E0;
-            win.setNavigationBarColor(bg);
-            if (Build.VERSION.SDK_INT >= 28) win.setNavigationBarDividerColor(bg);
-            if (Build.VERSION.SDK_INT >= 29) win.setNavigationBarContrastEnforced(false);
-            View decor = win.getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            if (darkMode) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            else flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            decor.setSystemUiVisibility(flags);
+            // 2026-12-08：API 35+ 配色 API 失效，导航栏改由键盘根视图背景铺满；低版本仍按原样上色
+            com.jhf.jiehuafa.UiStyle.setNavigationBarColor(win, bg);
+            com.jhf.jiehuafa.UiStyle.setNavigationBarIconLight(win, !darkMode);
         } catch (Throwable ignored) {
         }
     }

@@ -299,9 +299,7 @@ B2_MN_CR = [
       ion_mode="manual",
       net_override="2MnO4^- + 16H^+ + 10Cl^- = 2Mn^2+ + 5Cl2↑ + 8H2O",
       tags=["锰", "氧化还原"]),
-    R(["KMnO4", "H2O2", "H2SO4"], ["K2SO4", "MnSO4", "O2", "H2O"], ion_mode="manual",
-      net_override="2MnO4^- + 5H2O2 + 6H^+ = 2Mn^2+ + 5O2↑ + 8H2O",
-      tags=["锰", "氧化还原"]),
+    # 2026-12-10 KMnO4 + H2O2 分子式改由 reactions_b8 提供（原系数 2 不守恒，删除）
     R(["KMnO4", "FeSO4", "H2SO4"], ["K2SO4", "MnSO4", "Fe2(SO4)3", "H2O"],
       ion_mode="manual",
       net_override="MnO4^- + 5Fe^2+ + 8H^+ = Mn^2+ + 5Fe^3+ + 4H2O",

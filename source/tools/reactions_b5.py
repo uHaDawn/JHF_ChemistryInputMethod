@@ -234,10 +234,7 @@ B5_REDOX = [
       tags=["氧化还原", "卤素"]),
     R(["H2O2", "KI", "H2SO4"], ["I2", "K2SO4", "H2O"], ion_mode="manual",
       net_override="H2O2 + 2I^- + 2H^+ = I2 + 2H2O", tags=["氧化还原"]),
-    R(["H2O2", "KMnO4", "H2SO4"], ["MnSO4", "K2SO4", "O2", "H2O"],
-      ion_mode="manual",
-      net_override="5H2O2 + 2MnO4^- + 6H^+ = 2Mn^2+ + 5O2↑ + 8H2O",
-      tags=["氧化还原", "锰"]),
+    # 2026-12-10 KMnO4 + H2O2 分子式改由 reactions_b8 提供（原系数不守恒，删除）
     R(["Na2O2", "H2O"], ["NaOH", "O2"], ion_mode="manual",
       net_override="2Na2O2 + 2H2O = 4Na^+ + 4OH^- + O2↑", tags=["过氧化物"]),
     R(["Na2O2", "CO2"], ["Na2CO3", "O2"], ion_mode="manual",

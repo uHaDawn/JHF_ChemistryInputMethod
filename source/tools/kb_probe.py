@@ -10,13 +10,12 @@
     python tools/kb_probe.py shot.png --row 0    # 只看第 0 行（Q 行）
 """
 import argparse
-import io
 import sys
 
 import numpy as np
 from PIL import Image
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 
 
 def find_keys(img, white_min=248, row_ratio=0.35, col_ratio=0.3, min_key_px=40):

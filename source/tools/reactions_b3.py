@@ -188,7 +188,6 @@ B3_ELEMENTS = [
     R(["AlCl3", "NH3·H2O"], ["Al(OH)3", "NH4Cl"], tags=["铝", "复分解"]),
     R(["Al2(SO4)3", "NH3·H2O"], ["Al(OH)3", "(NH4)2SO4"], tags=["铝", "复分解"]),
     R(["Al(OH)3"], ["Al2O3", "H2O"], conditions="加热", ion_mode="none", tags=["铝"]),
-    R(["AlCl3"], ["Al", "Cl2"], conditions="电解,熔融", ion_mode="none", tags=["铝"]),
     R(["NaAlO2", "AlCl3", "H2O"], ["Al(OH)3", "NaCl"], tags=["铝", "双水解"]),
 
     # 铁
@@ -205,7 +204,7 @@ B3_ELEMENTS = [
     R(["Cu", "O2"], ["CuO"], conditions="加热", ion_mode="none", tags=["铜"]),
     R(["Cu", "O2", "CO2", "H2O"], ["Cu2(OH)2CO3"], ion_mode="none", tags=["铜"]),
     R(["Cu(OH)2"], ["CuO", "H2O"], conditions="加热", ion_mode="none", tags=["铜"]),
-    R(["CuSO4·5H2O"], ["CuSO4", "H2O"], conditions="加热", ion_mode="none", tags=["铜"]),
+    # 结晶水分解不支持化学式解析，2026-12-10 下线（见 reactions_b6.B6_CRYSTAL）
     R(["Cu2(OH)2CO3", "H2SO4"], ["CuSO4", "CO2", "H2O"], tags=["铜"]),
     R(["Cu2O", "H2SO4"], ["CuSO4", "Cu", "H2O"], tags=["铜", "歧化"]),
     R(["CuO", "NH3"], ["Cu", "N2", "H2O"], conditions="加热", ion_mode="none",

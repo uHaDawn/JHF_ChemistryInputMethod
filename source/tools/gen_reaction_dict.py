@@ -18,6 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import chem_balance as cb
+import ion_rules as ir
 
 # 首批反应库：中学常见反应（分子 + 离子），含条件与气体/沉淀标记。
 # gas/precip 与 reactants+products 同序。
@@ -391,15 +392,17 @@ def equation_with_marks(r, p, coeffs, cond, gas, precip):
     """
     notes, rest = split_condition_notes(cond, r)
     all_species = r + p
+    # 中学约定：反应物里已经有气体时，生成的气体不再标 ↑（如 H2 + Cl2 → 2HCl）
+    has_gas_reactant = any(f in ir.GAS_SPECIES for f in r)
     terms = []
     for i, f in enumerate(all_species):
         c = coeffs[i]
         term = (str(c) if c != 1 else "") + cb.pretty_formula(f)
         if i < len(r) and f in notes:
             term += "(" + notes[f] + ")"
-        if i < len(gas) and gas[i]:
+        if i >= len(r) and i < len(gas) and gas[i] and not has_gas_reactant:
             term += "↑"
-        if i < len(precip) and precip[i]:
+        if i >= len(r) and i < len(precip) and precip[i]:
             term += "↓"
         terms.append(term)
     left = " + ".join(terms[:len(r)])
@@ -409,10 +412,11 @@ def equation_with_marks(r, p, coeffs, cond, gas, precip):
 
 
 def all_entries():
-    """原有 112 条 + 分批扩充数据（reactions_extra / b2 / b3 / b4）。"""
+    """原有 112 条 + 分批扩充数据（reactions_extra / b2 ~ b6）。"""
     entries = list(reactions_raw)
     for name in ("reactions_extra", "reactions_b2", "reactions_b3",
-                 "reactions_b4", "reactions_b5", "reactions_b6"):
+                 "reactions_b4", "reactions_b5", "reactions_b6", "reactions_b7",
+                 "reactions_b8", "reactions_matrix", "reactions_b9"):
         try:
             mod = __import__(name)
         except ImportError:

@@ -42,7 +42,6 @@ B4_SUBSTITUTE = [
     R(["CHCl3", "Cl2"], ["CCl4", "HCl"], conditions="光照", ion_mode="none", tags=["有机", "取代"]),
     R(["C2H6", "Cl2"], ["C2H5Cl", "HCl"], conditions="光照", ion_mode="none", tags=["有机", "取代"]),
     R(["C6H6", "Br2"], ["C6H5Br", "HBr"], conditions="FeBr3", ion_mode="none", tags=["有机", "取代"]),
-    R(["C6H6", "Cl2"], ["C6H5Cl", "HCl"], conditions="光照", ion_mode="none", tags=["有机", "取代"]),
     R(["C6H6", "HNO3"], ["C6H5NO2", "H2O"], conditions="浓硫酸,加热", ion_mode="none",
       tags=["有机", "取代"]),
     R(["C6H6", "H2SO4"], ["C6H5SO3H", "H2O"], conditions="加热", ion_mode="none", tags=["有机", "取代"]),

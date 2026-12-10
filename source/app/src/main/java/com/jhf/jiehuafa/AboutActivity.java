@@ -30,9 +30,16 @@ import android.graphics.drawable.LayerDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.animation.ValueAnimator;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.PathInterpolator;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -97,6 +104,17 @@ import com.jhf.jiehuafa.ime.ChemKeyboardView;
  *   2026-11-09 作者卡与许可卡链接按客户要求拆开：整卡点击取消，改为右侧「哈潚」单独点击
  *              跳作者主页 https://github.com/uHaDawn；「出品工作室」右侧 HAGo 图标不做点击；
  *              许可卡「前往 GitHub · 访问」跳项目仓库 https://github.com/uHaDawn/JHF_ChemistryInputMethod。
+ *   2026-12-08 targetSdk 36 适配：系统栏改走 UiStyle，页面底色铺满系统栏区域；返回键改用
+ *              OnBackInvokedCallback；版本号与包可见性读取统一走 UiStyle。
+ *              返回预览：弹层打开时跟手下移预览；
+ *              弹层关闭后注销返回回调，交还系统播放原生预测性返回动画。
+ *   2026-12-10 返回键统一为 BackButtonView（与弹层共用同一组件）：删除页面顶部独立箭头，
+ *              只保留吸顶栏槽位的一个 48dp 圆钮；未吸顶时圆底与阴影透明、仅显示箭头，
+ *              吸顶过程中随滚动进度渐显，两个状态坐标完全一致（左 16dp、上 状态栏+12dp）。
+ *   2026-12-10 吸顶栏改用分层渐变模糊，渐变遮罩实色区由 33.72% 缩短到 17.73%，
+ *              并与弹层一致在顶部 55% 高度处结束，让模糊能露出来。
+ *   2026-12-10 自定义 overscroll：拖出边界时内容与吸顶栏模糊同步平移，松手弹性回弹。
+ *   2026-12-10 吸顶栏返回按钮内层图标改为完全不透明的纯黑/纯白。
  */
 public class AboutActivity extends Activity {
 
@@ -123,6 +141,10 @@ public class AboutActivity extends Activity {
     private ScrollView pageScroll;
     /** 底部大弹层（Figma 209-105 / 209-144 / 209-185）。 */
     private AboutSheet sheet;
+    /** API 33+ 的返回回调持有者（低版本为 null）。 */
+    private Object backCallback;
+    /** 当前是否注册了带手势进度的动画回调（API 34+ 且弹层打开时）。 */
+    private boolean backAnimated;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -155,6 +177,7 @@ public class AboutActivity extends Activity {
             applyImmersiveBars();
 
             buildRoundUi(accent);
+            setupBackCallback();
         } catch (Throwable e) {
             ErrorActivity.launch(this, e);
         }
@@ -170,22 +193,17 @@ public class AboutActivity extends Activity {
             // 吸顶栏返回圆钮的柔和阴影可以完整绘制进状态栏区域，不会被截断；
             // 状态栏区域由页面自身绘制（状态栏底垫按吸顶栏同色渐变，见 addStickyHeader）。
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
-            getWindow().setStatusBarColor(Color.TRANSPARENT);
-            getWindow().setNavigationBarColor(cBg);
-            if (Build.VERSION.SDK_INT >= 28) getWindow().setNavigationBarDividerColor(cBg);
-            if (Build.VERSION.SDK_INT >= 29) getWindow().setNavigationBarContrastEnforced(false);
-            View decor = getWindow().getDecorView();
-            int flags = decor.getSystemUiVisibility();
-            flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
-            flags |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
-            if (dark) {
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
-            } else {
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
-                flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            // 2026-12-08：API 35+ 配色 API 失效，状态栏/导航栏由 pageRoot 背景铺满；
+            // 低版本仍按原样上色，行为不变。
+            UiStyle.setSystemBarColors(getWindow(), Color.TRANSPARENT, cBg);
+            if (Build.VERSION.SDK_INT < 35) {
+                View decor = getWindow().getDecorView();
+                int flags = decor.getSystemUiVisibility();
+                flags |= View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                flags |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+                decor.setSystemUiVisibility(flags);
             }
-            decor.setSystemUiVisibility(flags);
+            UiStyle.setSystemBarIcons(getWindow(), !dark, !dark);
             // 刘海屏 / 挖孔屏：状态栏区域也按沉浸式铺满，避免顶部又被退回黑边。
             if (Build.VERSION.SDK_INT >= 28) {
                 getWindow().getAttributes().layoutInDisplayCutoutMode =
@@ -211,6 +229,8 @@ public class AboutActivity extends Activity {
     private void buildRoundUi(int accent) {
         pageRoot = new FrameLayout(this);
         pageRoot.setBackgroundColor(cBg);
+        // 返回键的阴影绘制在 48dp 组件边界之外，父容器不能把子 View 裁到自身 bounds
+        pageRoot.setClipChildren(false);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setBackgroundColor(cBg);
@@ -232,14 +252,7 @@ public class AboutActivity extends Activity {
         addStickyHeader(scroll, root);
         setContentView(pageRoot);
 
-        // ---- 返回：无柄左指箭头（12×22 原始比例，盒 11×20 由 fitCenter 等比缩放）----
-        ImageView back = new ImageView(this);
-        back.setImageResource(R.drawable.ic_back_chevron);
-        back.setColorFilter(dark ? 0xFF838383 : 0xFF5B5B5B);   // 设计稿实测返回箭头灰度
-        back.setOnClickListener(v -> finish());
-        LinearLayout.LayoutParams backLp = new LinearLayout.LayoutParams(dp(11), dp(20));
-        backLp.leftMargin = dp(6);
-        root.addView(back, backLp);
+        // ---- 返回键统一放在吸顶栏槽位（见 addStickyHeader），这里不再单独放顶部箭头 ----
 
         // ---- 标题 32sp Medium 高 34（上 24、左 11）----
         TextView title = new TextView(this);
@@ -302,7 +315,7 @@ public class AboutActivity extends Activity {
 
         LinearLayout rowDoc = roundLinkRow("应用文档", "访问");
         rowDoc.setPadding(dp(2), 0, 0, 0);
-        rowDoc.setOnClickListener(v -> openInBrowser(DOC_URL));
+        rowDoc.setOnClickListener(v -> new WebSheetDialog(this, "应用文档", DOC_URL, dark).show());
         LinearLayout.LayoutParams rowDocLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(22));
         rowDocLp.topMargin = dp(36);
@@ -396,7 +409,8 @@ public class AboutActivity extends Activity {
         lic.addView(compRow, compLp);
 
         LinearLayout githubRow = roundLinkRow("前往 GitHub", "访问");
-        githubRow.setOnClickListener(v -> openInBrowser(REPO_URL));
+        // 2026-12-10 「前往 GitHub」改用嵌套 WebView（系统内核）在页面内展示
+        githubRow.setOnClickListener(v -> new WebSheetDialog(this, "GitHub", REPO_URL, dark).show());
         LinearLayout.LayoutParams githubLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(22));
         githubLp.topMargin = dp(35);
@@ -432,7 +446,7 @@ public class AboutActivity extends Activity {
             protected void onDraw(Canvas c) {
                 paint.setShader(new LinearGradient(0, 0, 0, getHeight(),
                         new int[]{solid, solid, clear},
-                        new float[]{0f, 0.3372f, 1f}, Shader.TileMode.CLAMP));
+                        new float[]{0f, 0.1773f, 1f}, Shader.TileMode.CLAMP));
                 c.drawRect(0, 0, getWidth(), getHeight(), paint);
             }
         };
@@ -453,35 +467,12 @@ public class AboutActivity extends Activity {
         titleLp.topMargin = dp(17);
         bar.addView(title, titleLp);
 
-        FrameLayout circle = new FrameLayout(this);
-        // 返回圆钮阴影按客户 SVG 212-116：圆形四周均匀扩散、黑色 19%、模糊 23.35dp。
-        // 阴影是 bar 的子 View，随吸顶栏 alpha 一起渐显——吸顶栏没触发时 bar 为 GONE，
-        // 阴影也不会出现；触发后与背景模糊层同时淡入，不会有阴影突然满强度的硬切。
+        // 返回圆钮独立挂在 pageRoot 上（不随 bar 渐隐），未吸顶时只显示箭头，见下方 backBtn
         bar.setClipChildren(false);
-        CircleShadow shadow = new CircleShadow(this, 22f, 23.35f, 0.45f);
-        FrameLayout.LayoutParams shadowLp = new FrameLayout.LayoutParams(dp(91), dp(91));
-        shadowLp.leftMargin = dp(-15);
-        shadowLp.topMargin = dp(-11);
-        bar.addView(shadow, shadowLp);
-        GradientDrawable oval = new GradientDrawable();
-        oval.setShape(GradientDrawable.OVAL);
-        oval.setColor(dark ? 0xFF242424 : 0xFFFFFFFF);
-        circle.setBackground(oval);
-        circle.setOnClickListener(v -> finish());
-        ImageView icon = new ImageView(this);
-        // 与页面顶部同一支无柄左指箭头（12×22 原始比例，盒 11×20 等比缩放）。
-        icon.setImageResource(R.drawable.ic_back_chevron);
-        icon.setColorFilter(dark ? 0xFF838383 : 0xFF5B5B5B);
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(11), dp(20));
-        iconLp.gravity = Gravity.CENTER;
-        circle.addView(icon, iconLp);
-        FrameLayout.LayoutParams circleLp = new FrameLayout.LayoutParams(dp(44), dp(44));
-        circleLp.leftMargin = dp(8);
-        circleLp.topMargin = dp(12);
-        bar.addView(circle, circleLp);
 
         bar.setAlpha(0f);
-        bar.setVisibility(View.GONE);
+        // 不能用 GONE：GONE 的 View 不参与布局，模糊层拿不到宽高，永远建不出来
+        bar.setVisibility(View.VISIBLE);
         final int sbh = statusBarHeight();
         // 状态栏底垫：颜色与吸顶栏顶部一致，随吸顶栏同一 t 值淡入。它垫在吸顶栏下面，
         // 返回圆钮的阴影绘制在它之上，所以阴影上半部分可以完整显示到状态栏区域。
@@ -496,29 +487,126 @@ public class AboutActivity extends Activity {
         barLp.topMargin = sbh;
         pageRoot.addView(bar, barLp);
 
+        // 返回键（2026-12-10 统一为 BackButtonView）：坐标固定在吸顶栏槽位，
+        // 未吸顶 / 吸顶两个状态完全一致，只有圆底与阴影随滚动进度渐显。
+        final BackButtonView backBtn = new BackButtonView(this,
+                dark ? 0xFF242424 : 0xFFFFFFFF, dark ? 0xFFFFFFFF : 0xFF000000);
+        backBtn.setIcon(R.drawable.ic_back_chevron);
+        backBtn.setIconSize(11, 20);
+        backBtn.setOnClickListener(v -> finish());
+        backBtn.setCircleAlpha(0f);
+        backBtn.setShadowAlpha(0f);
+        // 组件自身已包含阴影盒（95dp），负边距让圆心仍落在 (16+24, 状态栏+12+24)
+        FrameLayout.LayoutParams backLp = new FrameLayout.LayoutParams(dp(95), dp(95));
+        backLp.leftMargin = dp(-7);
+        backLp.topMargin = sbh + dp(-11);
+        pageRoot.addView(backBtn, backLp);
+
         // 首次布局后拍一张 1/2 的内容快照（绘制时放大 2 倍 + GPU 高斯）；滚动时只平移，不再重绘。
+        // 首次可能还没完成布局，拍图会失败；失败时在下一帧重试，最多 3 次。
         root.getViewTreeObserver().addOnPreDrawListener(
                 new android.view.ViewTreeObserver.OnPreDrawListener() {
                     @Override
                     public boolean onPreDraw() {
                         root.getViewTreeObserver().removeOnPreDrawListener(this);
-                        Bitmap bmp = shrink(root, BarBlurView.K);
-                        if (bmp != null) blur.setSource(bmp, BarBlurView.K, 0);
+                        bindBlurLater(blur, root, 0, 0);
                         return true;
                     }
                 });
+
+        // 自定义 overscroll：系统拉伸不暴露位移量，自己同步内容与模糊层。
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        final float[] overY = {0f};
+        final float[] lastY = {0f};
+        final ValueAnimator[] bounce = {null};
+        scroll.setOnTouchListener((v, e) -> {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    lastY[0] = e.getRawY();
+                    if (bounce[0] != null) bounce[0].cancel();
+                    if (overY[0] != 0f) {
+                        overY[0] = 0f;
+                        applyOverscroll(scroll, blur, 0f);
+                    }
+                    break;
+                case MotionEvent.ACTION_MOVE: {
+                    // 用屏幕坐标计算位移：scroll 自身会被平移，getY() 会跟着变，形成反馈抖动
+                    float dy = e.getRawY() - lastY[0];
+                    lastY[0] = e.getRawY();
+                    if (Math.abs(dy) < 0.5f) break;
+                    boolean atTop = !scroll.canScrollVertically(-1);
+                    boolean atBottom = !scroll.canScrollVertically(1);
+                    if ((dy > 0 && atTop) || (dy < 0 && atBottom)) {
+                        // 渐近阻尼：越拉越吃力但不会突然停死
+                        float max = dp(220);
+                        float resist = 1f - Math.min(0.85f, Math.abs(overY[0]) / max);
+                        overY[0] += dy * 0.4f * resist;
+                        if (dy > 0) overY[0] = Math.max(0f, overY[0]);
+                        else overY[0] = Math.min(0f, overY[0]);
+                        applyOverscroll(scroll, blur, overY[0]);
+                    } else if (overY[0] != 0f) {
+                        overY[0] = 0f;
+                        applyOverscroll(scroll, blur, 0f);
+                    }
+                    break;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (overY[0] != 0f) {
+                        ValueAnimator a = ValueAnimator.ofFloat(overY[0], 0f);
+                        a.setDuration(240);
+                        a.setInterpolator(new PathInterpolator(0.16f, 0.84f, 0.22f, 1f));
+                        a.addUpdateListener(an -> {
+                            float val = (float) an.getAnimatedValue();
+                            overY[0] = val;
+                            applyOverscroll(scroll, blur, val);
+                        });
+                        bounce[0] = a;
+                        a.start();
+                    }
+                    break;
+            }
+            return false;
+        });
 
         scroll.setOnScrollChangeListener((v, sx, sy, oldX, oldY) -> {
             float t = (sy - dp(4)) / (float) dp(40);
             t = Math.max(0f, Math.min(1f, t));
             bar.setAlpha(t);
-            bar.setVisibility(t > 0f ? View.VISIBLE : View.GONE);
+            bar.setVisibility(View.VISIBLE);
+            // 返回键坐标不动，只让圆底与阴影随吸顶进度淡入
+            backBtn.setCircleAlpha(t);
+            backBtn.setShadowAlpha(t);
             blur.setScroll(sy);
             blur.setAlpha(t);
             // 状态栏底垫与吸顶栏同步淡入，不再由窗口系统栏取色（状态栏保持完全透明）。
             statusFill.setAlpha(t);
             statusFill.setVisibility(t > 0f ? View.VISIBLE : View.GONE);
         });
+    }
+
+    /** 自定义 overscroll：只平移内容子 View 与模糊层，保持 ScrollView 自身坐标不变，避免滚动被卡住。 */
+    private void applyOverscroll(ScrollView scroll, BarBlurView blur, float y) {
+        if (scroll.getChildCount() > 0) scroll.getChildAt(0).setTranslationY(y);
+        blur.setOverscroll(y);
+    }
+
+    /** 拍图失败时（首次布局未完成）在下一帧重试，最多 3 次。 */
+    private void bindBlurLater(final BarBlurView blur, final View content,
+                               final int origin, final int attempt) {
+        Bitmap bmp = shrink(content, BarBlurView.K);
+        if (bmp != null) {
+            blur.setSource(bmp, BarBlurView.K, origin);
+            return;
+        }
+        if (attempt < 3) {
+            content.post(new Runnable() {
+                @Override
+                public void run() {
+                    bindBlurLater(blur, content, origin, attempt + 1);
+                }
+            });
+        }
     }
 
     /** 内容快照（1/K 比例），用于吸顶栏的 GPU 高斯渐变模糊。 */
@@ -546,8 +634,10 @@ public class AboutActivity extends Activity {
         // 弹层移除后窗口重新获得焦点，ScrollView 会滚到刚才点过的行（许可卡在最底部）。
         sheet.onClosed = () -> {
             if (ps != null) ps.scrollTo(0, y);
+            refreshBackCallback();
         };
         sheet.openList(items, title, windowSnapshot());
+        refreshBackCallback();
     }
 
     /**
@@ -582,9 +672,68 @@ public class AboutActivity extends Activity {
 
     @Override
     public void onBackPressed() {
+        handleBack();
+    }
+
+    /** API 33+ 优先走 OnBackInvokedCallback（2026-12-08），低版本仍用 onBackPressed。 */
+    private void setupBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        refreshBackCallback();
+    }
+
+    /**
+     * 返回回调策略（2026-12-08）：只在弹层打开、需要接管返回时注册回调；
+     * 弹层关闭后直接注销，不注册任何回调，把页面返回交还系统，
+     * 由系统播放原生预测性返回动画（可以看到下层首页），效果与系统设置页一致。
+     */
+    private void refreshBackCallback() {
+        if (Build.VERSION.SDK_INT < 33) return;
+        boolean hasSheet = sheet != null && sheet.isOpen();
+        if (!hasSheet) {
+            if (backCallback != null) {
+                getOnBackInvokedDispatcher()
+                        .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
+                backCallback = null;
+                backAnimated = false;
+            }
+            return;
+        }
+        if (backCallback != null) {
+            if (backAnimated == (Build.VERSION.SDK_INT >= 34)) return;
+            getOnBackInvokedDispatcher()
+                    .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
+            backCallback = null;
+        }
+        if (Build.VERSION.SDK_INT >= 34) {
+            OnBackAnimationCallback cb = new OnBackAnimationCallback() {
+                @Override public void onBackStarted(BackEvent backEvent) {
+                    if (sheet != null) sheet.previewBack(0f);
+                }
+                @Override public void onBackProgressed(BackEvent backEvent) {
+                    if (sheet != null) sheet.previewBack(backEvent.getProgress());
+                }
+                @Override public void onBackCancelled() {
+                    if (sheet != null) sheet.cancelBackPreview();
+                }
+                @Override public void onBackInvoked() { handleBack(); }
+            };
+            backCallback = cb;
+            backAnimated = true;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        } else {
+            OnBackInvokedCallback cb = this::handleBack;
+            backCallback = cb;
+            backAnimated = false;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
+        }
+    }
+
+    private void handleBack() {
         // 面板打开时先由面板处理：内部还有全文页就退一层，回到列表主页才关闭整块面板。
         if (sheet != null && sheet.isOpen() && sheet.handleBack()) return;
-        super.onBackPressed();
+        finish();
     }
 
     /** 软件卡内一行：17sp 标题 + 71 宽右对齐 15sp 值 + 12×6 箭头（右缘贴内容右缘）。 */
@@ -654,11 +803,8 @@ public class AboutActivity extends Activity {
 
     /** 取安装包版本号（与首页「关于软件」行一致，避免写死）。 */
     private String appVersion() {
-        try {
-            String v = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-            if (v != null && !v.isEmpty()) return v;
-        } catch (Throwable ignored) {
-        }
+        String v = UiStyle.appVersion(this);
+        if (v != null && !v.isEmpty()) return v;
         return "0.0.1";
     }
 
@@ -692,12 +838,7 @@ public class AboutActivity extends Activity {
 
     /** QQ 是否已安装（Android 11+ 需要在 Manifest 声明 <queries> 才能查到）。 */
     private boolean isQqInstalled() {
-        try {
-            getPackageManager().getPackageInfo(QQ_PACKAGE, 0);
-            return true;
-        } catch (Throwable e) {
-            return false;
-        }
+        return UiStyle.isPackageInstalled(this, QQ_PACKAGE);
     }
 
     private boolean tryStart(Intent intent) {

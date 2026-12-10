@@ -56,6 +56,21 @@ def unpretty(s):
     return "".join(out)
 
 
+_RE_NOTE = re.compile(r"\(([^()]*)\)$")
+_RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def strip_note(formula):
+    """去掉物种末尾的条件标注，如「HCl(过量)」「O2(少量)」→ HCl / O2。
+
+    只剥离括号内是中文的标注，避免误伤 Ca(OH)2、Al2(SO4)3 这类化学式括号。
+    """
+    m = _RE_NOTE.search(formula)
+    if m and _RE_CJK.search(m.group(1)):
+        return formula[:m.start()]
+    return formula
+
+
 def parse_side(side):
     """解析一侧 '2H2O + SO4^2-' → ([化学式], [系数])。"""
     species = []
@@ -71,7 +86,7 @@ def parse_side(side):
         else:
             c = 1
             f = item
-        species.append(unpretty(f).strip())
+        species.append(strip_note(unpretty(f).strip()))
         coeffs.append(c)
     return species, coeffs
 
@@ -91,12 +106,21 @@ def parse_equation(eq, conditions=""):
         return None
     left, right = eq.split(sep, 1)
     right = right.strip()
+    # 条件括号：先按 conditions 精确匹配；conditions 里可能还带着已标注到反应物上的词
+    # （如「浓硝酸,加热」只显示「(加热)」），再按“括号内是中文”兜底。
+    # 产物可能以化学式括号开头，如 (CH3COO)2Ca、(NH4)2SO4，不能误剥离。
+    stripped = False
     if conditions:
         for c in (conditions, pretty_cond(conditions)):
             prefix = "(%s)" % c
             if right.startswith(prefix):
                 right = right[len(prefix):].strip()
+                stripped = True
                 break
+    if not stripped:
+        m = re.match(r"^\(([^()]*)\)\s*", right)
+        if m and _RE_CJK.search(m.group(1)):
+            right = right[m.end():]
     ls, lc = parse_side(left.strip())
     rs, rc = parse_side(right.strip())
     return ls, rs, lc + rc

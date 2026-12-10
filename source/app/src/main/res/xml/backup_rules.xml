@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  备份规则（2026-12-08）：只备份输入法设置（SharedPreferences）。
+  一旦声明 include，未列出的域默认不备份，Rime 部署目录、词库缓存与外部存储都不会进云端。
+-->
+<full-backup-content>
+    <include domain="sharedpref" path="." />
+</full-backup-content>

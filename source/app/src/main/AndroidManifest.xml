@@ -1,10 +1,9 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    android:versionCode="22"
-    android:versionName="1.0.2">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- 按键触感反馈（2026-10-26）：按键震动需要 VIBRATE 权限 -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- 关于软件页「软件交流群」（2026-10-31）：Android 11+ 包可见性，需声明才能检测 QQ 是否安装 -->
     <queries>
@@ -18,11 +17,14 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@style/AppTheme"
         android:extractNativeLibs="true"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:allowBackup="true">
 
         <activity
             android:name=".MainActivity"
             android:configChanges="uiMode"
+            android:enableOnBackInvokedCallback="true"
             android:exported="true" />
 
         <!--
@@ -61,6 +63,7 @@
 
         <activity
             android:name=".AboutActivity"
+            android:enableOnBackInvokedCallback="true"
             android:exported="false" />
 
         <activity

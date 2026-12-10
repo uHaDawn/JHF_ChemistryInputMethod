@@ -130,19 +130,9 @@ for _n, _o in [("Fe(NO3)3", "Fe2O3"), ("Al(NO3)3", "Al2O3"),
 # --------------------------------------------------------------------------- #
 # 六、结晶水合物
 # --------------------------------------------------------------------------- #
-B6_CRYSTAL = [
-    R(["CuSO4·5H2O"], ["CuSO4", "H2O"], conditions="加热", ion_mode="none",
-      tags=["结晶水"]),
-    R(["CuSO4", "H2O"], ["CuSO4·5H2O"], ion_mode="none", tags=["结晶水"]),
-    R(["Na2CO3·10H2O"], ["Na2CO3", "H2O"], conditions="风化", ion_mode="none",
-      tags=["结晶水"]),
-    R(["Na2SO4·10H2O"], ["Na2SO4", "H2O"], conditions="加热", ion_mode="none",
-      tags=["结晶水"]),
-    R(["CaSO4·2H2O"], ["CaSO4", "H2O"], conditions="加热", ion_mode="none",
-      tags=["结晶水"]),
-    R(["MgCl2·6H2O"], ["MgCl2", "H2O"], conditions="加热", ion_mode="none",
-      tags=["结晶水"]),
-]
+# 结晶水分解：chem_balance 不支持「CuSO4·5H2O / 5H2O」这类带点或带数字前缀的化学式，
+# 2026-12-10 复核时整组下线，避免输出系数错误的条目。
+B6_CRYSTAL = []
 
 # --------------------------------------------------------------------------- #
 # 七、卤素 / 拟卤素 / 归中与滴定
@@ -251,8 +241,6 @@ B6_ELECTRO = [
     R(["MgCl2"], ["Mg", "Cl2"], conditions="电解,熔融", ion_mode="none",
       tags=["电解"]),
     R(["CaCl2"], ["Ca", "Cl2"], conditions="电解,熔融", ion_mode="none",
-      tags=["电解"]),
-    R(["AlCl3"], ["Al", "Cl2"], conditions="电解,熔融", ion_mode="none",
       tags=["电解"]),
 ]
 
@@ -395,7 +383,6 @@ for _ox, _acid, _p in [
     ("CuO", "HNO3", "Cu(NO3)2"),
     ("FeO", "HCl", "FeCl2"),
     ("FeO", "H2SO4", "FeSO4"),
-    ("FeO", "HNO3", "Fe(NO3)2"),
     ("Fe2O3", "HNO3", "Fe(NO3)3"),
     ("MgO", "HCl", "MgCl2"),
     ("MgO", "H2SO4", "MgSO4"),

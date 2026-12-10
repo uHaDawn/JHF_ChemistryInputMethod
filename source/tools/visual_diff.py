@@ -10,14 +10,13 @@
 差异图把超差像素标成洋红，便于肉眼定位。
 """
 import argparse
-import io
 import os
 import sys
 
 import numpy as np
 from PIL import Image
 
-sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+sys.stdout.reconfigure(encoding="utf-8")
 
 # 键盘类截图（kbd_* / it_* 的键盘用例）里，IME 窗口从 y≈1390 起。
 # 上半屏是宿主 App（Chrome），会随剪贴板提示、搜索建议行等随机内容变化，不参与比对。
