@@ -10,6 +10,143 @@
  *
  * 你应已随本程序收到一份 GNU 通用公共许可证副本；如果没有，请见
  * <https://www.gnu.org/licenses/>。
+ *
+ * 修改日志：
+ *   2026-12-19 数字页计算器候选栏芯片（客户要求）：实现键盘侧 onCalcChanged 存式子 / 结果并刷新
+ *              候选栏；refreshCandidates 在有有效结果时只显示 makeCalcChip 单行「式子 = 结果」
+ *              芯片（客户反馈不要「点击上屏结果」说明行，故不带副标题、上下各 5dp 撑高），
+ *              点击调 keyboard.commitCalcResult 上屏结果并清空式子
+ *              （未锁定补「=」→ 1+3=4；按过「=」锁定时等号已在输入框，只补结果）；
+ *              discardPendingInput 统一复位入口一并清计算器状态，避免收起 / 换输入框后残留旧芯片。
+ *   2026-12-15 功能页新增「英文单词后补全空格」开关（prefs 键 english_space_after_word，默认关闭）：
+ *              开启后英文模式（!pinyinMode）+ 普通键盘（MODE_NORMAL）点击智能联想候选词时，
+ *              自动在词后补一个空格并触发下一轮 bigram 联想，无需用户手动按空格；
+ *              化学模式 / 中文模式 / 开关关闭时行为与原来完全一致。防双空格：前文末尾已是
+ *              空格时不再补。新增 isEnglishWord 门控，仅纯 ASCII 字母与撇号构成的候选才补空格。
+ *   2026-12-15 智能联想（A 方案）IME 集成：仅普通中文模式下，上屏后组合区变空时取
+ *              光标前 64 字前文，异步（Dispatchers.Default）调 AssociationInjector
+ *              走 ONNX 预测下一词，主线程回填 smartSuggestions 并刷新候选栏；
+ *              重新输入即清空并取消在途推理；推理失败静默降级。与化学符号联想解耦。
+ *   2026-12-15 修复 P4：联想候选点击上屏后主动触发下一轮；触发范围放宽到普通模式中文+英文前文。
+ *   2026-12-15 修复英文模式不触发联想：英文字母直出上屏不进组合区，没有「组合区非空→空」
+ *              边沿，triggerSmartAssociation 从不被调用；改为英文直出后主动触发一次
+ *              （全键 onCharNormal 与九键 onCharT9 两条直出路径均补）。
+ *   2026-12-15 修复普通模式空组合区智能候选被六键快捷行挤占：有联想时隐藏快捷行，清空后按原条件恢复。
+ *   2026-12-15 修复联想态候选栏控制键：updateCandBarButtons 原只按 composing 判定「有候选」，
+ *              联想态组合区为空导致「→」被隐藏、按键b 退回 ⌄；把「普通模式、组合区空、
+ *              smartSuggestions 非空」也计入有候选态，联想时恢复 logo-候选词-→-✕ 布局。
+ *              clearCandidatesFromChip 同步补 smartSuggestions.clear() 与 AssociationInjector.cancel()，
+ *              点 ✕ 后联想候选消失、按键b 复原为 ⌄。化学模式与配平态语义不变。
+ *   2026-12-15 英文敲完整词后无联想（内置英文 bigram 语料接线）：两处卡点——
+ *              ① triggerSmartAssociation 的末尾字符过滤只认中文与 ASCII 字母，"hello " 这类
+ *                 以空格 / 标点结尾的前文被直接 return；② 英文字母直出不进组合区，空格走
+ *                 onActionNormal 的 ACT_SPACE 空组合区分支只 commitText(" ")、标点走 onCharNormal
+ *                 末尾分支只 commitText(s)，两条上屏路径都没有触发联想，缺「组合区非空→空」边沿。
+ *              改法：过滤放宽出「末尾是分隔符但紧邻其前是完整英文词」一条，且限定 !pinyinMode
+ *              （中文拼音模式的「汉字 + 空格」不新增触发，化学模式仍由 kbMode 门控挡掉）；
+ *              ACT_SPACE 空组合区分支与 onCharNormal 标点分支各补一次 triggerSmartAssociation。
+ *   2026-12-15 修复英文「正在打词」时点前缀补全候选文本重复：输入框已有 "hello Wo"，点候选
+ *              "world" 得到 "hello Woworld"。根因：英文字母是直出上屏（ic.commitText）不进组合区，
+ *              makeSmartCand 的 onClick 无条件 commitNormal(word) 只把整词追加在已敲前缀后面，
+ *              clearAppComposing 管不到这截已确认文本；association/EnglishPick 本就是为「替换已敲
+ *              前缀」写的，却从未被主代码接线。改法：新增 commitSmartCand + englishPrefixDrop，
+ *              点击时取光标前 64 字前文，用 EnglishPick.dropLength（以 insertion 的非 null 作「需
+ *              替换式上屏」信号）算出已敲前缀长度：>0 先 deleteSurroundingText 撤掉前缀再上屏候选
+ *              整词，=0（中文联想、英文整词后带空格 / 标点的 bigram 联想、前文为空）行为与原来一致；
+ *              删前核对光标前确实是这截前缀、组合区非空时不删。不上屏 insertion 尾部那个空格
+ *              （滑行输入遗留语义，候选点击与中文候选一致，不引入自动空格），点击后照旧主动补一轮联想。
+ *   2026-12-15 修复直出退格后联想候选不跟随：onActionNormal 的 ACT_BACK 在组合区为空时只
+ *              sendDownUpKeyEvents(KEYCODE_DEL)，英文字母已上屏不进组合区，删除既不产生
+ *              「组合区非空→空」边沿、也没人刷新联想，候选栏留着删除前的旧词（clearSuggestions
+ *              只清化学联想符号 suggestSymbols，管不到 smartSuggestions）。改法：删除后触发一次
+ *              重新联想。
+ *   2026-12-15 修复长按删除时候选栏抽搐（不断在快捷按钮行与候选之间切换）：triggerSmartAssociation
+ *              原先每次触发都先 clear + refreshCandidates，候选一空快捷行立刻露出、回调回来又
+ *              隐藏；长按删除连发退格让这两态高频交替。改法：① 触发时不再预先清空，旧候选原地
+ *              保留到回调一次性替换，整个请求周期候选栏只变一次；② 退格改 120ms 防抖，连发期间
+ *              只跑最后一次；③ 前文已不满足联想条件（删空 / 只剩空格标点）时走 clearSmartSuggestions
+ *              撤掉旧候选，避免残留。
+ *   2026-12-16 客户反馈英文模式仍输出全角标点（，。？！等）：英文字母直出时 pinyinMode = false，
+ *              但键帽上的标点是全角字符，onCharNormal / onCharT9 直接 commitText 原样上屏。
+ *              改法：普通键盘两个字符入口统一走 punctForOutput → punctToHalfWidth（单一映射函数），
+ *              英文模式全角转半角、中文（pinyinMode = true）原样；化学模式（kbMode != MODE_NORMAL）
+ *              在 onChar 里已分流到直通分支，不经此处，化学符号 / 单位 / 上下标语义不变。
+ *   2026-12-16 客户反馈展开候选界面后整卡高度与「键盘调节」后的键盘不一致：openCandPanel 取
+ *              keyboard.getHeight()，键盘尚未测量（刚弹出输入法 / 刚从 GONE 恢复）时为 0，
+ *              旧代码落到固定 280dp，用户把键盘调高 / 调矮后的比例被整个丢掉。改法：取不到实测
+ *              高度时按键盘布局同一套公式换算 —— standardHeightPx() ×（悬浮 floatHRatio /
+ *              其它 kbHeight），候选栏与 1dp 分割线未测量时分别取 measuredHeight 与 1dp。
+ *   2026-12-16 展开候选界面高度仍与键盘调节不一致（二次修复）：上一版只处理了「键盘未测量」，
+ *              真正的偏差来自取值时机——键盘调节只改 ChemKeyboardView 内部的 userScaleH 并重测，
+ *              「调完立刻展开」时 keyboard.getHeight() 可能还是上一轮布局的旧值。改法：优先取
+ *              kbSlot 的实测高度（由键盘真实撑起，调节后必同步），取不到再退回 keyboard.getHeight()，
+ *              最后才按布局同一套公式换算，不再有固定 dp 兜底。
+ *   2026-12-16 英文模式「，/。」键显示半角：键帽 label / chem 是构建期写死的全角字符，绘制层
+ *              不感知输入模式，导致英文模式键上仍是「，/。」、上屏却是半角。改法：绘制时按
+ *              pinyinMode 取字形（stackKeyLabel / stackKeyChem），中文全角、英文半角，与输出一致。
+ *   2026-12-16 修复收起键盘后重新打开仍残留上一次的联想候选：discardPendingInput 是「收起 /
+ *              焦点移走 / 应用切走 / 换输入框 / 切模式」的统一复位入口，原先只清化学联想符号
+ *              suggestSymbols，没清智能联想 smartSuggestions，字段留着旧候选，重新呼出键盘时
+ *              refreshCandidates 又把它重画出来。改法：同一入口清空 smartSuggestions 并
+ *              AssociationInjector.cancel()，在途推理一起作废，重开后候选栏为空。
+ *   2026-12-16 候选栏收起键的向下无柄箭头换成 Miuix 图标库里的 ChevronBackward：
+ *              原来是自绘的 ic_chevron_down_small。现按工具栏其他 Miuix 图标（ic_tool_*）的同一做法，
+ *              把符号导出成矢量资源 ic_miuix_chevron_down（向左无柄箭头旋转为向下），
+ *              ImageView 直接引用，深浅色仍由 ImageView 着色。
+ *              打字中显示的 ✕ 不变；九键的收起图标仍用原图标。
+ *   2026-12-16 习惯学习（移植 Rime 用户词典调频思想到自研联想）：触发联想时快照本次前文
+ *              （smartAssocText），点击联想候选上屏后按「上下文 key → 选中词」记入
+ *              AssociationHabit（filesDir 落盘，500ms 防抖）；AssociationInjector 拿到
+ *              候选池后按习惯表加权排序——用户点过的词后续更容易排到前面，越用越准。
+ *              上下文 key：中文取末字、英文取最后一个完整词；清空联想 / 收起键盘时
+ *              快照一并复位。
+ *   2026-12-16 客户要求：展开的候选词列表从翻页式（5×5 网格 + ‹ › 翻页键）改为在矩形蒙版内
+ *              上下滑动的多行多列表格。NormalCandPanel 侧用 ScrollView 承载每行 5 列的网格；
+ *              collectPanelItems 原先只收 5 页（约 25 格刚好够网格），滑动表格需要更多离线
+ *              候选，改为最多收 12 页；每项仍记下 pageOffset + indexInPage，点击上屏按偏移
+ *              翻页选中逻辑不变。
+ *   2026-12-17 修复自动模式空格不确认反应物（客户反馈：分开输入三个离子后「发生反应」
+ *              提示「未找到匹配的反应」）：ACT_SPACE 化学分支走 commitCandidate /
+ *              commitAndSuggest，两者在自动模式都只往组合区追加文字、不生成芯片，
+ *              多个反应物被拼成一个长串当作单一反应物查库，必然 0 条。改法：自动模式
+ *              组合区非空时空格调 keyboard.addReactionSlot + clearComposing 确认芯片
+ *              （与蓝色加号一致），组合区为空时无动作（不往应用输入框写空格）；
+ *              非自动模式行为不变。
+ *   2026-12-17 工具栏新增「字体」按钮（Figma 370-14 / 370-15）：点按后快捷按钮行整行让位给
+ *              字体选择胶囊「默认字体 / 𝗔𝗯𝗰 / 𝓐𝓫𝓬 / 𝑨𝒃𝒄 / 𝐴𝑏𝑐 + ✕」，胶囊内选样式即写入
+ *              prefs 键 font_style 并持久化；点 ✕ 关闭胶囊后六颗功能按钮恢复。样式经
+ *              FontStyles 作用于上屏文本的 ASCII 字母（英文直出 / 联想候选 / 化学模式与配平
+ *              上屏），中文、数字、标点一律原样；打字、返回页、剪切板、联想态等
+ *              候选栏状态切换时胶囊自动收起。
+ *   2026-12-17 字体胶囊三处补齐：① 样式字母上屏后英文联想失效——前文判定与 EnglishPick
+ *              撤前缀都按 ASCII 写，改为先 FontStyles.toAscii 反向归一化，删除长度再经
+ *              rawTailLength 换算回 UTF-16（样式字母占代理对 2 char）；② 候选栏字形跟随
+ *              （makeNormalCand / makeSmartCand / makeMiniCand / makeCand / makeFormulaCand）；
+ *              ③ 化学模式字形跟随（commitAndSuggest / commitTextDirect 配平方程式 /
+ *              makeUnitCand / selectPanelItem / commitRawTypedInput / rime 自动提交文本）。
+ *   2026-12-17 工具栏改左右滚动（客户反馈：多一颗按钮后收起键被挤出候选栏）：快捷行包进
+ *              HorizontalScrollView 按权重占中间剩余宽度，logo 品牌圆键与 ⌄ 收起键固定在
+ *              两端不再受按钮数量影响；按钮溢出时在滚动容器左右边缘叠两条与候选栏同色的
+ *              渐隐遮罩，滚到该侧尽头即自动隐藏。
+ *   2026-12-17 修正快捷行宽度：候选区 candContainer 同样是权重 1f，会与快捷行平分剩余宽度
+ *              （实测只剩 3 颗按钮）。改为快捷行露出时把候选区权重压到 0 独占整行、切回候选
+ *              / 剪切板 / 配平态再恢复 1f；遮罩带宽 14dp 收到 10dp，末颗按钮多余右边距去掉，
+ *              快捷行每次露出复位到最左，保证 7 颗功能键按屏宽尽量同屏显示。
+ *   2026-12-17 工具栏底色改跟字母键帽：品牌 logo 圆键、7 颗快捷按钮与 ⌄ 收起键的胶囊底色
+ *              由 ColorSchemePrefs.keyboardChip（浮起圆底 SURF_CHIP）改取 keyboardKeyCap
+ *              （字符键键帽 SURF_KEY），与键盘字母键完全同色；取色本身按 prefs 现读，
+ *              深浅色切换与键盘配色方案（含莫奈取色）变化时在 applyTheme 一并刷新。
+ *   2026-12-19 修复中文输入法大写键失效：普通拼音模式与化学拼音模式的字母分支此前把字母
+ *              一律转小写送进组合区/Rime，shiftOn 从不被消费；现按下大写键后仅接下来第一个
+ *              字母以大写英文直出（不进拼音，已有未确认拼音先原样上屏），输出后立刻复位
+ *              未触发状态；非字母字符（标点/数字等）按完同样复位一次性大写，避免状态残留。
+ *   2026-12-19 化学键盘字母页功能行插入「123」键（客户要求）：化学模式点 123 进数字页后，
+ *              onChar 化学分支新增数字页直出分支——键帽字符（数字 / 运算符 / 小数点 / 斜杠等）
+ *              与普通输入法一致直接 commitText 上屏，不再把数字按质量数开头送进组合区；
+ *              切入数字页时若仍有未确认的组合区，先按 commitRawTypedInput 原样上屏再直出。
+ *   2026-12-19 临时排查日志（定位数字页顶部坐标与普通键盘不一致，结论确认后删除）：
+ *              onPageChanged 进入数字页时 post 一行 JHF_GEOM，打印候选栏高度 / 可见性、
+ *              键盘视图高、卡片高、宿主高与 minimumHeight，用于区分差异出在键帽排版还是卡片各段高度。
  */
 package com.jhf.jiehuafa.ime;
 
@@ -251,8 +388,44 @@ import java.util.regex.Pattern;
  *              高度改为直接取键盘实际高度，去掉 240dp 下限（键盘调节收窄 / 浮窗紧凑时不再偏高）。
  *   2026-12-08 targetSdk 36 适配：键盘窗口导航栏配色改走 UiStyle，图标明暗走 WindowInsetsController；
  *              壁纸广播动态注册显式声明 NOT_EXPORTED。
+ *   2026-12-12 键盘调节替换为 ResizeOverlay（移植 CyIME「键盘尺寸与位置」面板，删除 AdjustOverlay）：
+ *              调节时输入宿主全屏，浮层自绘压暗背景 + 调节框 + 控件，卡片实时预览；
+ *              四边/四角拖拽只动被拖边，整框拖动（框内空白 / 顶部「拖动移动」胶囊 / 悬浮底部移动条）；
+ *              居中吸附 12dp、固定左右边吸附屏幕中线、悬浮吸附左右屏边，吸附振动；
+ *              透明度滑杆（0.3~1，仅悬浮生效）、悬浮/分体切换按钮、重置/取消/完成；
+ *              悬浮旋转手柄 ±90°（0/±90° 4° 吸附，顶部条与底部拖钮守屏），旋转卡片触摸区按 12 横带近似；
+ *              悬浮几何独立持久化：kb_f_w_dp / kb_f_h / kb_f_x_dp / kb_f_b_dp / kb_f_pos /
+ *              kb_f_rot（横竖屏 _land 分开）+ kb_f_alpha（全局），确认才写、取消恢复快照；
+ *              悬浮位置改为持久化（撤销 2026-10-29「位置不记忆」），抓手松手即保存；
+ *              ChemKeyboardView 新增 standardHeightPx()，矩形 ↔ 高度比例换算不再按 compact 估算。
+ *   2026-12-13 回车键标签自适应：onStartInputView 按输入框 EditorInfo.imeOptions 下发
+ *              setEnterLabel（发送/搜索/前往/完成/下一步/上一步；未声明按多行/单行回退
+ *              换行/前往）。按键行为不变（仍 KEYCODE_ENTER，由编辑器响应动作）。
+ *   2026-12-13 浅色模式候选栏 / 工具栏 / 候选面板 / 剪切板面板底色统一为键盘底板
+ *              #E5E6E8（原 #E0E0E0，共 7 处；深色 #252525 不变）。
+ *   2026-12-14 配色方案接线：accentColor() 改读 ColorSchemePrefs.keyboardAccent
+ *              （统一开关默认跟随应用配色；无色=#2E73F3，莫奈/固定色相走 MD3 生成），
+ *              候选栏 / 工具栏 / 键盘调节 / logo 勾选等散落的 #2E73F3 硬编码全部改随
+ *              accentColor()，键面强调色系随「个性化 → 显示 → 配色」选择生效。
+ *   2026-12-15 长按气泡坐标修复（客户反馈首行对齐、下面两行整体上偏）：键盘传入的浮层
+ *              坐标改为「键盘局部坐标」，由 onLongPressPopup 用 getLocationInWindow 求出
+ *              键盘相对 floatCard 的偏移后平移——原来直接把键盘 getTop()（恒为 0）当根
+ *              布局坐标，浮层整体上移了抓手 + 候选栏的高度。
+ *   2026-12-15 回车键标签按 AOSP 规范修正（客户反馈 QQ 聊天框显示「完成」应为「换行」）：
+ *              enterLabelFor 改为「actionLabel 优先 → IME_FLAG_NO_ENTER_ACTION 强制换行 →
+ *              action 映射 → 未声明按多行/单行回退」。多行输入框（TextView 自动置
+ *              NO_ENTER_ACTION，QQ 就是 DONE + 该位）不再被误判成「完成」。
+ *   2026-12-15 客户反馈修复：①候选栏首选候选的背景框（普通页 + 展开页两处）由硬编码
+ *              #D9D9D9/#4A4A4A 改走 keyboardChip，随配色方案（含莫奈）变化；
+ *              ②候选栏与键盘之间的 1dp 分割线按客户要求删除（视图保留，背景置透明，
+ *              避免破坏既有高度补偿/显隐逻辑）。
+ *   2026-12-14 GBoard 层级校准（客户反馈圆底沉进背景）：候选栏工具栏圆底 / 品牌卡 /
+ *              更多候选圆底 / 返回胶囊 / 展开页背景改走 keyboardChip（浮起卡档——
+ *              浅色近白 / 深色比键帽亮），不再用操作键色。
  */
 public class JhfImeService extends InputMethodService implements ChemKeyboardView.Listener {
+
+    private static final String TAG = "JhfImeService";
 
     private static final Set<String> TWO_LETTER_ELEMENTS = new HashSet<>(Arrays.asList(
             "He", "Li", "Be", "Ne", "Na", "Mg", "Al", "Si", "Cl", "Ar", "Ca", "Sc", "Ti",
@@ -283,13 +456,67 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     private ImageView shortcutMode, shortcutTheme, shortcutFloat, shortcutIme;
     /** 2026-11-04 追加两颗快捷键：键盘调节（进编辑态）与剪切板（开剪切板面板）。 */
     private ImageView shortcutAdjust, shortcutClip;
+    /**
+     * 2026-12-17「字体」按钮与字体选择胶囊（Figma 370-14 / 370-15）：点字体按钮后
+     * shortcutRow 整行隐藏，胶囊顶上显示 5 种拉丁字母样式 + ✕；样式持久化到 prefs 键
+     * font_style（见 FontStyles），仅普通模式上屏的 ASCII 字母受影响。
+     */
+    private ImageView shortcutFont;
+    /**
+     * 工具栏滚动容器（2026-12-17 客户反馈第 7 颗按钮把收起键挤没了）：shortcutRow 包进
+     * HorizontalScrollView，外层 FrameLayout 叠左右两条渐隐遮罩。品牌圆键与收起键仍是
+     * candBar 的直接子 View 固定在两端，快捷行按权重占中间剩余宽度、随内容左右滚动。
+     */
+    private FrameLayout shortcutWrap;
+    private HorizontalScrollView shortcutScroll;
+    private View shortcutFadeLeft, shortcutFadeRight;
+    private LinearLayout fontCapsule;
+    private final List<TextView> fontCapsuleItems = new ArrayList<>();
+    private ImageView fontCapsuleClose;
+    private View fontCapsuleDivider;
+    private boolean fontPickerOpen = false;
+    /** 当前拉丁字母样式（0 默认 / 1 无衬线粗体 / 2 粗花体 / 3 粗斜体 / 4 斜体）。 */
+    private int fontStyle = FontStyles.DEFAULT;
     /** 剪切板面板（2026-11-04，Figma 248-16）：顶替键盘视图，候选栏保留并显示「返回」。 */
     private ClipPanel clipPanel;
     private boolean clipOpen = false;
-    /** 键盘调节编辑态浮层（2026-11-04，249-204 / 249-394）与用户保存的几何参数。 */
-    private AdjustOverlay adjustOverlay;
+    /** 键盘调节编辑态浮层（2026-12-12 换为 ResizeOverlay，移植 CyIME 尺寸与位置面板）。 */
+    private ResizeOverlay resizeOverlay;
+    /**
+     * 键盘几何默认值（2026-12-14 定稿：由用户实机调好的设置固化为出厂默认，
+     * 新安装 / 清除数据 / 「重置」按钮均回到这套布局）：
+     * 高度比例 0.994、平铺底部抬高 48dp（2026-12-14 由 60 下调）、
+     * 竖屏悬浮底距 163.4dp（横屏仍 24dp）。
+     */
+    private static final float DEF_KB_HEIGHT = 0.994f;
+    private static final float DEF_KB_GAP_DP = 48f;
+    private static final float DEF_FLOAT_BOTTOM_DP_PORTRAIT = 163.4f;
+    private static final float DEF_FLOAT_BOTTOM_DP_LANDSCAPE = 24f;
     /** 键盘调节保存值（2026-11-04）：左边界占比 / 宽度占比 / 纵向比例 / 底部间隙（dp）。 */
-    private float kbLeft = 0f, kbWidth = 1f, kbHeight = 1f, kbGapDp = 0f;
+    private float kbLeft = 0f, kbWidth = 1f, kbHeight = DEF_KB_HEIGHT, kbGapDp = DEF_KB_GAP_DP;
+    /**
+     * 悬浮键盘独立几何（2026-12-12，对齐 CyIME KeyboardHeightProfiles：固定/悬浮分开、
+     * 横竖屏分开存）：卡片宽 dp（0 = 默认）、键盘纵向比例（与平铺 kbHeight 独立）、
+     * 中心相对屏中水平偏移 dp、底边距宿主底 dp、透明度（0.3~1）、旋转角（±90）。
+     */
+    private float floatWidthDp = 0f, floatHRatio = 1f;
+    private float floatOffsetXDp = 0f, floatBottomDp = DEF_FLOAT_BOTTOM_DP_PORTRAIT;
+    private float floatAlpha = 1f, floatRotation = 0f;
+    /** 是否存过悬浮位置：没存过时每次呼出落默认位（水平居中、距底默认值）。 */
+    private boolean floatPosSaved = false;
+    /** 调节编辑态：预览只改内存字段，完成才写偏好，取消恢复快照。 */
+    private boolean adjusting = false;
+    private int adjustMode = ChemKeyboardView.LAYOUT_FULL;
+    private int snapLayout;
+    private float snapKbLeft, snapKbWidth, snapKbHeight, snapKbGap;
+    private float snapFloatW, snapFloatH, snapFloatX, snapFloatB, snapFloatAlpha, snapFloatRot;
+    private boolean snapFloatPosSaved;
+    private int snapFloatX2, snapFloatY2;
+    private final android.graphics.RectF rectBeforeSplit = new android.graphics.RectF();
+    private boolean hasRectBeforeSplit = false;
+    private final android.graphics.RectF rectBeforeFloat = new android.graphics.RectF();
+    private boolean hasRectBeforeFloat = false;
+    private final android.graphics.RectF adjustRect = new android.graphics.RectF();
     /** 剪切板历史：最多 50 条、新的在前，持久化在偏好 clip_history（JSON 数组）。 */
     private final List<String> clips = new ArrayList<>();
     private android.content.ClipboardManager clipboardManager;
@@ -324,13 +551,15 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     /** 配平态用于把 ⌄ 顶到最右的空隙（等宽 weight=1，平时 GONE 不占位）。 */
     private View balancedSpacer;
     private boolean reactBalanced = false;
-    /** 无输入状态下按键b 的箭头图标（13×7）。 */
-    private int collapseIdleIcon = R.drawable.ic_chevron_down_small;
-    /** 按键b 当前实际显示的图标，避免每次重复 setImageResource（0 = 还没设过）。 */
-    private int collapseIconShown = 0;
+    /** 无输入状态下按键b 的箭头图标（Miuix 无柄箭头，首次使用时生成）。 */
+    private Drawable collapseIdleDrawable;
+    /** 按键b 当前是否显示「清空候选」✕，避免每次重复切换图标。 */
+    private boolean collapseShowingClear;
     /** 候选字界面（Figma 216-519）：展开时与键盘互斥显示，高度对齐键盘，卡片总高不变。 */
     private NormalCandPanel candPanel;
     private boolean candPanelOpen = false;
+    /** 键盘 / 剪切板共用槽位（2026-12-16）：展开候选界面时取它的实测高度，跟随键盘调节。 */
+    private FrameLayout kbSlotRef;
     /** 候选字界面里跨页收集到的候选（页偏移 + 页内下标，上屏时按它翻回对应页）。 */
     private final List<NormalCandPanel.Item> candPanelItems = new ArrayList<>();
     /** 首字母筛选列（由候选首字的声母汇总，后台建表后回填）。 */
@@ -362,6 +591,15 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
      * 窗口高度裁成 0 高，导致卡片收不到触摸、候选栏不显示）。
      */
     private FrameLayout inputHost, floatCard, gripBar;
+    /**
+     * 自动模式反应栏的撑高基准高度（-1 = 当前未撑高，2026-12-15）：
+     * 展开动画前把窗口一次性撑到「基准 + 一行反应栏」，卡片随后逐帧生长贴底，
+     * 不会每帧改变窗口尺寸。
+     */
+    private int autoGrowBaseH = -1;
+    /** 反应选择浮层（2026-12-15，Miuix ComposeView 加到 inputHost，与 ResizeOverlay 同模式）。 */
+    private View reactionOverlay;
+    private boolean reactionPickerShowing;
     private View gripLineView;
     private LinearLayout cardColumn;
     private boolean floatPositioned = false;
@@ -381,6 +619,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     private SharedPreferences.OnSharedPreferenceChangeListener prefListener;
     /** 按键震动反馈（主界面「通用 → 触感反馈」，2026-10-26）。 */
     private boolean haptic = true;
+    /** 英文单词后补全空格开关（2026-12-15，prefs 键 english_space_after_word，默认关闭）。 */
+    private boolean englishSpace = false;
     /** 壁纸变了：「自动」主题的缓存色作废，键盘在屏上时立即换色。 */
     private BroadcastReceiver wallpaperReceiver;
 
@@ -414,6 +654,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     /** 已应用到 Rime 的方案下标，避免每次呼出键盘都重复切方案（-1 表示未知）。 */
     private int rimeSchemaApplied = -1;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    /** 长按删除的联想防抖：连发退格期间只跑最后一次，避免候选栏在快捷行与候选间反复切换。 */
+    private static final long SMART_ASSOC_BACKSPACE_DELAY_MS = 120;
+    private final Runnable smartAssocAfterBackspace =
+            () -> triggerSmartAssociation(getCurrentInputConnection());
 
     private static final String[] THEME_NAMES = {"AgBr", "KMnO₄", "CuCl₂", "Fe₂O₃"};
     private static final String[] THEME_IDS = {"agbr", "kmno4", "cucl2", "fe2o3"};
@@ -490,6 +734,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         boolean follow = p.getBoolean("follow", false);
         darkMode = follow ? systemDark() : p.getBoolean("dark", false);
         haptic = p.getBoolean("haptic", true);
+        englishSpace = p.getBoolean("english_space_after_word", false);
+        // 2026-12-17 字体胶囊选的拉丁字母样式，旧版本无此键时回默认
+        fontStyle = Math.max(FontStyles.DEFAULT,
+                Math.min(FontStyles.COUNT - 1, p.getInt("font_style", FontStyles.DEFAULT)));
         kbLayout = p.getInt("kb_layout", ChemKeyboardView.LAYOUT_FULL);
         kbMode = p.getInt("kb_mode", ChemKeyboardView.MODE_CHEM);
         // 旧偏好里残留的值统一夹到合法范围（0 全拼 / 1 双拼 / 2 九键）
@@ -503,14 +751,30 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         }
         // 键盘调节（2026-11-04）：左边界 / 宽度 / 高度 / 底部间隙。
         // 旧版本存的是居中收窄的 kb_scale_w，这里回退读它并还原成居中左边界，升级后尺寸不变。
+        // 2026-12-14：缺省值改用 DEF_KB_* 常量（用户实机定稿值），新装即为该布局。
         float oldW = Math.max(0.3f, Math.min(1f, p.getFloat("kb_scale_w", 1f)));
         kbWidth = Math.max(0.3f, Math.min(1f, p.getFloat("kb_width", oldW)));
         kbLeft = Math.max(0f, Math.min(1f - kbWidth, p.getFloat("kb_left", (1f - kbWidth) / 2f)));
-        kbHeight = Math.max(0.65f, Math.min(1.35f, p.getFloat("kb_height", p.getFloat("kb_scale_h", 1f))));
-        kbGapDp = Math.max(0f, p.getFloat("kb_gap", 0f));
+        kbHeight = Math.max(0.65f, Math.min(1.35f,
+                p.getFloat("kb_height", p.getFloat("kb_scale_h", DEF_KB_HEIGHT))));
+        kbGapDp = Math.max(0f, p.getFloat("kb_gap", DEF_KB_GAP_DP));
+        // 悬浮几何独立保存（2026-12-12）：横竖屏后缀分开，互不覆盖；透明度全局一份
+        String fs = isLandscape() ? "_land" : "";
+        floatWidthDp = Math.max(0f, p.getFloat("kb_f_w_dp" + fs, 0f));
+        floatHRatio = Math.max(0.5f, Math.min(1.8f, p.getFloat("kb_f_h" + fs, 1f)));
+        floatOffsetXDp = p.getFloat("kb_f_x_dp" + fs, 0f);
+        floatBottomDp = Math.max(0f, p.getFloat("kb_f_b_dp" + fs, defaultFloatBottomDp()));
+        floatPosSaved = p.getBoolean("kb_f_pos" + fs, false);
+        floatAlpha = Math.max(0.3f, Math.min(1f, p.getFloat("kb_f_alpha", 1f)));
+        floatRotation = Math.max(-90f, Math.min(90f, p.getFloat("kb_f_rot" + fs, 0f)));
         loadClips(p);
         // 「自动」主题的颜色来自系统壁纸，进程起来后必须解析一次
         ChemKeyboardView.resolveAutoColors(this);
+    }
+
+    /** 悬浮键盘默认底距：竖屏用定稿值 163.4dp，横屏沿用原 24dp。 */
+    private float defaultFloatBottomDp() {
+        return isLandscape() ? DEF_FLOAT_BOTTOM_DP_LANDSCAPE : DEF_FLOAT_BOTTOM_DP_PORTRAIT;
     }
 
     /** 读出剪切板历史（JSON 数组字符串；只读一次，之后以内存为准）。 */
@@ -601,10 +865,21 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         normalCache.clear();
         current = null;
         suggestSymbols.clear();
+        // 2026-12-16 智能联想候选同样不能跨会话残留：本方法是「收起键盘 / 焦点移走 / 应用切走 /
+        // 换输入框 / 切键盘模式」的统一复位入口，原先只清了化学联想符号 suggestSymbols，
+        // smartSuggestions 留在字段里，重新呼出键盘时 refreshCandidates 会把上一次的候选重画出来。
+        // 清空的同时取消在途推理，避免收起前发出的请求在重新打开后回填旧结果。
+        if (!smartSuggestions.isEmpty()) smartSuggestions.clear();
+        com.jhf.jiehuafa.association.AssociationInjector.cancel();
+        // 2026-12-16 习惯学习：联想前文快照一并作废，避免复位后误把旧上下文记进习惯表
+        smartAssocText = null;
         shiftOn = false;
         shiftHeld = false;
         if (keyboard != null) keyboard.setShiftOn(false);
+        // 2026-12-19 计算器式子同样不能跨会话残留：收起 / 失焦 / 换输入框时一并清空
+        if (keyboard != null) keyboard.calcReset();
         if (candPanelOpen) closeCandPanel();
+        fontPickerOpen = false;   // 2026-12-17 收起键盘 / 换输入框时字体胶囊一并复位
         if (candList != null && composingView != null) updateComposition();
     }
 
@@ -678,9 +953,14 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
      * 无输入 → 只留按键b（⌄ 收起键盘），按键a「→」完全隐藏；
      * 打字中 → 按键a 出现，按键b 换成 ✕（清空候选）。
      * 组合区为空即视为无输入，所有状态变化都收敛到这一个入口，避免图标与功能不同步。
+     * 例外（2026-12-15）：普通模式组合区为空但有智能联想候选时，同样按「打字中」布局处理。
      */
     private void updateCandBarButtons() {
-        boolean active = composing.length() > 0;
+        // 2026-12-15 智能联想态也算「有候选」：普通模式、组合区为空但 smartSuggestions
+        // 非空时，恢复「→」展开键并把按键b 切成 ✕（清空联想候选）；化学模式不受影响。
+        boolean smartAssoc = kbMode == ChemKeyboardView.MODE_NORMAL
+                && composing.length() == 0 && !smartSuggestions.isEmpty();
+        boolean active = composing.length() > 0 || smartAssoc;
         candInputActive = active;
         syncShortcutVisibility();
         boolean showMore = kbMode == ChemKeyboardView.MODE_NORMAL && active;
@@ -691,10 +971,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             candMoreFade.setVisibility(showMore ? View.VISIBLE : View.GONE);
         }
         if (collapseChip != null) {
-            int icon = active ? R.drawable.ic_clear_small : collapseIdleIcon;
-            if (collapseIconShown != icon) {
-                collapseChip.setImageResource(icon);
-                collapseIconShown = icon;
+            if (collapseShowingClear != active) {
+                if (active) collapseChip.setImageResource(R.drawable.ic_clear_small);
+                else collapseChip.setImageDrawable(collapseIdleDrawable());
+                collapseShowingClear = active;
             }
         }
         if (reactBalanced) hideOriginalCandBarButtons();
@@ -717,6 +997,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         normalCache.clear();
         current = null;
         suggestSymbols.clear();
+        // 2026-12-15 ✕ 也要清掉智能联想候选并取消在途推理，否则联想态点 ✕ 后候选仍在、
+        // updateCandBarButtons 会把按键b 重新判成 ✕，无法复原为 ⌄。
+        if (!smartSuggestions.isEmpty()) smartSuggestions.clear();
+        com.jhf.jiehuafa.association.AssociationInjector.cancel();
         if (expanded) toggleCandExpanded();
         updateComposition();
     }
@@ -726,12 +1010,12 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         if (candMoreChip == null) return;
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
-        g.setColor(darkMode ? 0xFF3A3A3A : 0xFFD9D9D9);
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
         g.setCornerRadius(5 * d);
         candMoreChip.setBackground(g);
-        candMoreChip.setColorFilter(darkMode ? 0xFFFFFFFF : 0xFF000000);
+        candMoreChip.setColorFilter(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardLabel(this, darkMode));
         if (candMoreFade != null) {
-            int edge = darkMode ? 0xFF252525 : 0xFFE0E0E0;
+            int edge = com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode);
             SmoothDrawable fade = new SmoothDrawable();
             fade.setGradient(edge & 0x00FFFFFF, edge);
             candMoreFade.setBackground(fade);
@@ -845,7 +1129,9 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     /** 把一次按键的 Rime 结果应用到 UI 状态：提交已上屏文本、回填组合区与候选。 */
     private void applyRimeResult(RimeProcessResult r, InputConnection ic) {
         if (r == null) return;
-        if (ic != null && r.committedText.length() > 0) ic.commitText(r.committedText, 1);
+        if (ic != null && r.committedText.length() > 0) {
+            ic.commitText(FontStyles.apply(fontStyle, r.committedText), 1);
+        }
         composing.setLength(0);
         composing.append(r.inputText);
         rimeCandTexts.clear();
@@ -942,7 +1228,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         // 否则某些应用会把组合区当普通文本留在输入框里，上屏后出现「43个」
         if (ic != null) {
             clearAppComposing(ic, pending);
-            if (committed.length() > 0) ic.commitText(committed, 1);
+            if (committed.length() > 0) ic.commitText(FontStyles.apply(fontStyle, committed), 1);
         }
         updateComposition();
     }
@@ -986,7 +1272,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         // 2026-11-05 九键上屏同样先撤应用侧数字串，避免「43个」
         if (ic != null) {
             clearAppComposing(ic, pending);
-            if (committed.length() > 0) ic.commitText(committed, 1);
+            if (committed.length() > 0) ic.commitText(FontStyles.apply(fontStyle, committed), 1);
         }
         updateComposition();
     }
@@ -1029,6 +1315,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         loadPrefs();
+        // 横竖屏切换：放弃未保存的调节（几何按方向分开存），按新方向偏好重建
+        if (adjusting) hideAdjustOverlay();
         // 2026-11-05 横竖屏等配置变化属于系统中断：未确认的组合区丢弃，避免重建后接着旧串
         discardPendingInput();
         if (keyboard != null) {
@@ -1048,11 +1336,32 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
 
     /** 当前强调色：圆润风格固定 #2E73F3。 */
     private int accentColor() {
-        return UiStyle.ACCENT;
+        // 2026-12-14 配色方案：统一开关默认跟随应用配色；莫奈走壁纸管线，其余 MD3 生成。
+        // 2026-12-15 莫奈种子来源由「兼容性壁纸取色」决定（官方 dynamic color ↔ 静态取色），
+        // 统一收口到 ColorSchemePrefs.monetSeed。
+        int idx = com.jhf.jiehuafa.ui.ColorSchemePrefs.effectiveKeyIndex(
+                getSharedPreferences("jhf_settings", Context.MODE_PRIVATE));
+        if (idx == com.jhf.jiehuafa.ui.ColorSchemePrefs.IDX_MONET) {
+            return com.jhf.jiehuafa.ui.ColorSchemePrefs.monetSeed(this);
+        }
+        return com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardAccent(this, darkMode, 0);
     }
 
     @Override
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    // 入口仅做异常包装；拖动抓手不实现 performClick 的说明见 buildInputView。
     public View onCreateInputView() {
+        try {
+            return buildInputView();
+        } catch (Throwable t) {
+            android.util.Log.e(TAG, "构造键盘失败，降级为最小视图", t);
+            return buildFallbackInputView();
+        }
+    }
+
+    /** 原 onCreateInputView 方法体（异常边界见入口方法，2026-12-14）。 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private View buildInputView() {
         float d = getResources().getDisplayMetrics().density;
         loadPrefs();
 
@@ -1107,7 +1416,12 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         // 键盘调节 / 剪切板（2026-11-09 客户新图标，24×24 viewport，同样按 19×19 显示）
         shortcutAdjust = shortcutChip(R.drawable.ic_tool_adjust, 8, 8, 8, 8);
         shortcutClip = shortcutChip(R.drawable.ic_tool_clip, 8, 8, 8, 8);
-        shortcutMode.setOnClickListener(v -> keyboard.showModePopup());
+        // 2026-12-17「字体」按钮（Figma 370-14）：点开字体选择胶囊，功能按钮行整行让位。
+        shortcutFont = shortcutChip(R.drawable.ic_tool_font, 10, 12, 10, 12);
+        shortcutFont.setOnClickListener(v -> toggleFontPicker());
+        shortcutMode.setOnClickListener(v -> {
+            if (keyboard != null) keyboard.showModePopupAtView(shortcutMode);
+        });
         shortcutTheme.setOnClickListener(v -> onAction(ChemKeyboardView.ACT_DARK));
         shortcutFloat.setOnClickListener(v -> onAction(ChemKeyboardView.ACT_FLOAT));
         shortcutAdjust.setOnClickListener(v -> onAction(ChemKeyboardView.ACT_ADJUST));
@@ -1119,7 +1433,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         addShortcutChip(shortcutAdjust);
         addShortcutChip(shortcutClip);
         addShortcutChip(shortcutIme);
+        addShortcutChip(shortcutFont);
+        buildShortcutScroll();
         restyleShortcutChips();
+        buildFontCapsule();
 
         // 配平态候选栏（2026-11-08 / 273_218）：品牌圆键右侧依次是
         // 「已配平」60×31（左距 10 由品牌键的右边距提供）、「撤销」61×35、「确认」61×35（左距 9）。
@@ -1198,9 +1515,11 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         candContainer.addView(candExpanded);
 
         // 候选栏右侧 ⌄ = 收起键盘（客户 2026-10-15 明确：底部 ⇌ 才是切换输入法，⌄ 是这个）
-        // 187-1873/188-2117 用 13×7 小号箭头
-        collapseIdleIcon = R.drawable.ic_chevron_down_small;
-        collapseChip = iconChip(collapseIdleIcon, (int) (35 * d));
+        // 2026-12-16 换成 Miuix 无柄箭头，画成 18dp 位图（折角实际约占 13dp，与原来的 13×7 观感相近）
+        collapseChip = new ImageView(this);
+        collapseChip.setScaleType(ImageView.ScaleType.CENTER);
+        collapseChip.setImageDrawable(collapseIdleDrawable());
+        restyleIconChip(collapseChip, (int) (35 * d));
         // 2026-11-02 按键b：无输入时收起键盘；打字中变成「清空候选」（✕），点完自动复原
         collapseChip.setOnClickListener(v -> {
             if (candInputActive) clearCandidatesFromChip();
@@ -1250,7 +1569,12 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         candBar.addView(brandChip);
         candBar.addView(balancedRow);
         candBar.addView(pageChip);
-        candBar.addView(shortcutRow);
+        // 2026-12-17 快捷行改由滚动容器顶上：权重占满品牌键与收起键之间的剩余宽度，
+        // 7 颗按钮放不下时左右滚动，两端固定键不再被挤出候选栏。
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                0, (int) (35 * d), 1f);
+        candBar.addView(shortcutWrap, swLp);
+        candBar.addView(fontCapsule);   // 2026-12-17 字体胶囊：与快捷行互斥显示（同权重占位）
         candBar.addView(candContainer);
         candBar.addView(candMoreFade);
         candBar.addView(candMoreChip);
@@ -1291,6 +1615,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         // 剪切板与键盘共用同一槽位（2026-11-09）：槽位高度由键盘撑起，剪切板 MATCH_PARENT
         // 铺满整个槽位，切换只改可见性——高度天然完全一致，也跟随键盘调节实时变化。
         FrameLayout kbSlot = new FrameLayout(this);
+        kbSlotRef = kbSlot;
         kbSlot.addView(keyboard, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         clipPanel = new ClipPanel(this, clipPanelListener());
@@ -1315,67 +1640,16 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         // 不传 LayoutParams：它自己在显示时按浮层区域设置宽高与边距。
         floatCard.addView(popupView);
 
-        // 键盘调节编辑态浮层（2026-11-04，249-204 / 249-394）：盖在整张卡片之上。
-        // 高度由浮层在 onMeasure 里按卡片内容高现算（不占用卡片测量，避免撑高整屏）
-        adjustOverlay = new AdjustOverlay(this, new AdjustOverlay.Callback() {
-            @Override
-            public void onPreview(float left, float width, float h, float gapPx) {
-                // 拖动即实时重排键盘：左右边界 / 键高 / 底部间隙全部跟手，输入法底边不动
-                applyUserBox(left, width, h, gapPx);
-                // 浮层不必再单独 requestLayout（2026-11-05）：键盘重排会向上冒泡到 floatCard，
-                // 同一次遍历里浮层按新的卡片高重新测量；额外再请求一次只会每帧多走一趟布局，
-                // 表现为拖动时的抽搐 / 卡顿。
-            }
-
-            @Override
-            public void onSave(float left, float width, float h, float gapPx) {
-                kbLeft = left;
-                kbWidth = width;
-                kbHeight = h;
-                kbGapDp = gapPx / getResources().getDisplayMetrics().density;
-                if (prefs != null) {
-                    prefs.edit().putFloat("kb_left", left).putFloat("kb_width", width)
-                            .putFloat("kb_height", h).putFloat("kb_gap", kbGapDp).apply();
-                }
-                applyUserBox(kbLeft, kbWidth, kbHeight,
-                        kbGapDp * getResources().getDisplayMetrics().density);
-                hideAdjustOverlay();
-            }
-
-            @Override
-            public void onCancel() {
-                // 放弃实时预览，键盘恢复为已保存的几何
-                applyUserBox(kbLeft, kbWidth, kbHeight,
-                        kbGapDp * getResources().getDisplayMetrics().density);
-                hideAdjustOverlay();
-            }
-        }, new AdjustOverlay.FrameSource() {
-            @Override
-            public void fillFrame(android.graphics.RectF out) {
-                fillAdjustFrame(out);
-            }
-
-            @Override
-            public int contentHeight() {
-                return cardContentHeight();
-            }
-
-            @Override
-            public float bottomGap() {
-                // 键盘底与卡片底的间距 = 键盘布局底部外边距（底部拖手拖出来的空白）
-                if (keyboard == null) return 0f;
-                ViewGroup.LayoutParams lp = keyboard.getLayoutParams();
-                return lp instanceof ViewGroup.MarginLayoutParams
-                        ? ((ViewGroup.MarginLayoutParams) lp).bottomMargin : 0f;
-            }
-        });
-        adjustOverlay.setVisibility(View.GONE);
-        // 宽度跟随卡片；高度由浮层自己按卡片内容高度现算（不参与卡片撑高，见 AdjustOverlay.onMeasure）
-        floatCard.addView(adjustOverlay, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
-
         // 输入视图宿主：铺满/断开时高度正好一张卡片；浮窗时铺满整屏当画布（触摸区域收窄见 onComputeInsets）
         inputHost = new FrameLayout(this);
+
+        // 键盘调节编辑态浮层（2026-12-12，ResizeOverlay，移植 CyIME 尺寸与位置面板）：
+        // 铺满整个输入宿主，调节时宿主全屏；框与控件都在宿主坐标系里，
+        // 实时预览只挪卡片、浮层不动，手势不再受卡片重排影响
+        resizeOverlay = new ResizeOverlay(this, resizeHost());
+        resizeOverlay.setVisibility(View.GONE);
+        inputHost.addView(resizeOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         applyTheme();
         applyCandBarMode();
         applyLayoutMode();
@@ -1384,22 +1658,39 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         return inputHost;
     }
 
+    /** 最小可用兜底视图：构造键盘失败时返回它，保证输入法进程存活（切换输入法后可恢复）。 */
+    private View buildFallbackInputView() {
+        TextView tv = new TextView(this);
+        tv.setText("键盘加载失败，请切换输入法后重试");
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextSize(14);
+        tv.setTextColor(0xFF9F9F9F);
+        tv.setBackgroundColor(0xFFEAEAEA);
+        tv.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (120 * getResources().getDisplayMetrics().density)));
+        return tv;
+    }
+
     /**
      * 卡片底色（浮窗时的卡片本身；直角，跟随深浅色）。
      * 2026-11-09 新配色：浅色浮窗卡片跟随键盘底板 #E0E0E0，深色 #252525。
      */
     private SmoothDrawable cardBackground() {
         SmoothDrawable g = new SmoothDrawable();
-        g.setColor(darkMode ? 0xFF252525 : 0xFFE0E0E0);
+        // 2026-12-14 键盘配色随方案：浮窗卡片底色与键盘底板同源（无色 = 定稿值）
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode));
         g.setCornerRadius(18 * getResources().getDisplayMetrics().density);
         return g;
     }
 
-    /** 候选栏/键盘分割线颜色（浅 #D9D9D9 / 深 #3A3A3A），随深浅色刷新。 */
+    /**
+     * 候选栏/键盘分割线：2026-12-15 客户要求删除该分割线（视觉上不再绘制）。
+     * 视图仍保留——既有高度补偿与显隐逻辑依赖它，删除视图会引入布局误差。
+     */
     private void restyleCandDivider() {
         if (candDivider == null) return;
         SmoothDrawable g = new SmoothDrawable();
-        g.setColor(darkMode ? 0xFF3A3A3A : 0xFFD9D9D9);
+        g.setColor(Color.TRANSPARENT);
         candDivider.setBackground(g);
     }
 
@@ -1410,12 +1701,12 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     private void restyleCardColumnBg() {
         if (cardColumn == null) return;
         SmoothDrawable g = new SmoothDrawable();
-        if (kbLayout == ChemKeyboardView.LAYOUT_FLOAT) {
+        if (activeLayout() == ChemKeyboardView.LAYOUT_FLOAT) {
             cardColumn.setBackground(cardBackground());
             return;
         }
         g.setColor(keyboard != null ? keyboard.getKeyboardBg()
-                : (darkMode ? 0xFF252525 : 0xFFE0E0E0));
+                : com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode));
         g.setCornerRadius(0);
         cardColumn.setBackground(g);
     }
@@ -1436,11 +1727,17 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
      */
     private void applyLayoutMode() {
         if (keyboard == null || inputHost == null || floatCard == null) return;
+        autoGrowBaseH = -1;   // 布局模式变化后重新量撑高基准（2026-12-15）
         keyboard.setLayoutMode(kbLayout);
         // 横竖屏切换后同步紧凑比例（浮窗 0.85/0.78，平铺与分体 1.0）
         keyboard.setCompactScale(keyboardCompactScale());
-        applyUserBox(kbLeft, kbWidth, kbHeight,
-                kbGapDp * getResources().getDisplayMetrics().density);
+        // 悬浮：宽度由卡片承担，键盘在卡片内铺满；纵向比例独立（2026-12-12 悬浮几何独立）
+        if (kbLayout == ChemKeyboardView.LAYOUT_FLOAT) {
+            applyUserBox(0f, 1f, floatHRatio, 0f);
+        } else {
+            applyUserBox(kbLeft, kbWidth, kbHeight,
+                    kbGapDp * getResources().getDisplayMetrics().density);
+        }
         boolean floatMode = kbLayout == ChemKeyboardView.LAYOUT_FLOAT;
         if (gripBar != null) gripBar.setVisibility(floatMode ? View.VISIBLE : View.GONE);
         restyleCardColumnBg();
@@ -1474,13 +1771,26 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
             lp.leftMargin = 0;
             lp.topMargin = 0;
+            // 贴底：自动模式高度动画期间宿主被撑得比卡片高，卡片必须仍贴屏幕底边，
+            // 这样逐帧长高只让顶边上移，键帽与底部芯片行保持不动（2026-12-15）
+            lp.gravity = Gravity.BOTTOM;
             floatCard.setLayoutParams(lp);
             inputHost.requestLayout();
         }
     }
 
-    /** 浮窗卡片宽度：手机 380dp（比平板常用的 420dp 更紧凑）；再按紧凑比例缩小。 */
+    /** 浮窗卡片宽度：用户调过就用保存值（2026-12-12），否则按默认规则。 */
     private int floatCardWidth() {
+        float d = getResources().getDisplayMetrics().density;
+        int sw = displaySize().x;
+        if (floatWidthDp > 0) {
+            return Math.max(1, Math.min(Math.round(floatWidthDp * d), sw - (int) (8 * d)));
+        }
+        return defaultFloatCardWidth();
+    }
+
+    /** 默认浮窗宽度：手机 380dp（比平板常用的 420dp 更紧凑）；再按紧凑比例缩小。 */
+    private int defaultFloatCardWidth() {
         float d = getResources().getDisplayMetrics().density;
         int sw = displaySize().x;
         float baseDp = isTablet() ? 420f : 380f;
@@ -1538,14 +1848,20 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         return h > 0 ? h : displaySize().y;
     }
 
-    /** 首次进入浮窗：水平居中、贴底上方 24dp。 */
+    /** 进入浮窗落位：有保存位置按保存值（2026-12-12 位置持久化），否则水平居中、距底 24dp。 */
     private void setFloatDefaultPosition() {
         int cardW = floatCardWidth();
         floatCardH = 0;
         int cardH = cardHeight(cardW);
         Point size = displaySize();
-        floatX = (size.x - cardW) / 2;
-        floatY = hostHeight() - cardH - (int) (24 * getResources().getDisplayMetrics().density);
+        float d = getResources().getDisplayMetrics().density;
+        if (floatPosSaved) {
+            floatX = Math.round(size.x / 2f + floatOffsetXDp * d - cardW / 2f);
+            floatY = Math.round(hostHeight() - floatBottomDp * d - cardH);
+        } else {
+            floatX = (size.x - cardW) / 2;
+            floatY = hostHeight() - cardH - (int) (24 * d);
+        }
     }
 
     /**
@@ -1566,7 +1882,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
         lp.leftMargin = floatX;
         lp.topMargin = floatY;
+        lp.gravity = Gravity.TOP | Gravity.LEFT;
         floatCard.setLayoutParams(lp);
+        floatCard.setAlpha(floatAlpha);
+        floatCard.setRotation(floatRotation);
         if (refreshTouchRegion) inputHost.requestLayout();
     }
 
@@ -1574,11 +1893,40 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         placeFloatCard(true);
     }
 
-    /** 把卡片位置限制在输入视图内（上下左右都不能拖出屏）。 */
+    /** 把卡片位置限制在输入视图内；旋转卡片按旋转守卫规则（顶部条与底部拖钮不出屏）。 */
     private void clampFloat(int cardW, int cardH) {
         Point size = displaySize();
+        float d = getResources().getDisplayMetrics().density;
+        int hostH = hostHeight();
+        if (Math.abs(floatRotation) >= 0.05f) {
+            float[] b = ResizeOverlay.rotatedOffsetBounds(size.x, hostH, cardW, cardH,
+                    floatRotation, d);
+            float offX = floatX + cardW / 2f - size.x / 2f;
+            float bottom = hostH - floatY - cardH;
+            offX = b[0] <= b[1] ? Math.max(b[0], Math.min(b[1], offX)) : (b[0] + b[1]) / 2f;
+            bottom = b[2] <= b[3] ? Math.max(b[2], Math.min(b[3], bottom)) : (b[2] + b[3]) / 2f;
+            floatX = Math.round(size.x / 2f + offX - cardW / 2f);
+            floatY = Math.round(hostH - bottom - cardH);
+            return;
+        }
         floatX = Math.max(0, Math.min(floatX, size.x - cardW));
-        floatY = Math.max(0, Math.min(floatY, Math.max(0, hostHeight() - cardH)));
+        floatY = Math.max(0, Math.min(floatY, Math.max(0, hostH - cardH)));
+    }
+
+    /** 松手后持久化悬浮位置（中心水平偏移 + 底边距，横竖屏分开）。 */
+    private void saveFloatPosition() {
+        if (floatCard == null || prefs == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        Point size = displaySize();
+        int cardW = floatCard.getWidth() > 0 ? floatCard.getWidth() : floatCardWidth();
+        int cardH = cardHeight(cardW);
+        floatOffsetXDp = (floatX + cardW / 2f - size.x / 2f) / d;
+        floatBottomDp = (hostHeight() - floatY - cardH) / d;
+        floatPosSaved = true;
+        String fs = isLandscape() ? "_land" : "";
+        prefs.edit().putFloat("kb_f_x_dp" + fs, floatOffsetXDp)
+                .putFloat("kb_f_b_dp" + fs, floatBottomDp)
+                .putBoolean("kb_f_pos" + fs, true).apply();
     }
 
     /** 抓手拖动：整卡（含候选栏）跟着手指上下左右走。 */
@@ -1597,8 +1945,9 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                 return true;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                // 松手后再刷新触摸区域，避免拖动中途被窗口重布局打断
+                // 松手后再刷新触摸区域，避免拖动中途被窗口重布局打断；位置落偏好（2026-12-12）
                 placeFloatCard(true);
+                saveFloatPosition();
                 return true;
             default:
                 return true;
@@ -1614,21 +1963,57 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     @Override
     public void onComputeInsets(Insets outInsets) {
         super.onComputeInsets(outInsets);
+        Point size = displaySize();
+        // 调节编辑态：整个浮层（含框外压暗区）都接收触摸。
+        // 顶部偏移必须报 0 而不是 size.y：报 size.y 等于告诉应用「键盘不占任何高度」，
+        // 应用会当成输入法已收起，播放收起键盘的过渡动画并把输入框挪回原位，
+        // 被遮罩盖住的区域就在底下乱动（2026-12-15）。
+        if (adjusting) {
+            outInsets.contentTopInsets = 0;
+            outInsets.visibleTopInsets = 0;
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+            outInsets.touchableRegion.set(0, 0, size.x, size.y);
+            return;
+        }
+        // 反应选择浮层：触摸区扩到全屏（浮窗时遮罩可点），但 contentTopInsets 保持
+        // super 默认值、不报 0——报 0 会让应用以为键盘已收起，播放收起动画并挪输入框
+        //（与上方 adjusting 注释同一教训，2026-12-15）。
+        if (reactionPickerShowing) {
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
+            outInsets.touchableRegion.set(0, 0, size.x, size.y);
+            return;
+        }
         if (kbLayout != ChemKeyboardView.LAYOUT_FLOAT || floatCard == null
                 || floatCard.getParent() != inputHost) return;
-        Point size = displaySize();
         outInsets.contentTopInsets = size.y;
         outInsets.visibleTopInsets = size.y;
         outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION;
         int w = floatCard.getWidth() > 0 ? floatCard.getWidth() : floatCardWidth();
         int h = cardHeight(w);
-        outInsets.touchableRegion.set(floatX, floatY, floatX + w, floatY + h);
+        // 旋转卡片：触摸区按 12 条横带近似（CyIME floatingRotatedTouchStrips）
+        adjustRect.set(floatX, floatY, floatX + w, floatY + h);
+        ResizeOverlay.unionTouchRegion(outInsets.touchableRegion, adjustRect, floatRotation);
     }
 
     @Override
     public void onLongPressPopup(List<String> opts, android.graphics.RectF box,
                                  int hover, float ax, float ay) {
-        if (popupView != null) popupView.update(opts, box, hover, ax, ay);
+        if (popupView == null) return;
+        if (box == null || keyboard == null || floatCard == null) {
+            popupView.update(opts, box, hover, ax, ay);
+            return;
+        }
+        // 2026-12-15 坐标修复：键盘传来的是「键盘自身局部坐标」，而浮层挂在 floatCard 上，
+        // 二者之间还隔着卡片列（抓手 + 候选栏 + 分割线）。键盘的 getTop() 恒为 0，
+        // 直接当根坐标用会让浮层整体上移一整个候选栏高度（首行靠贴顶勉强对齐、越往下
+        // 越偏）。这里用窗口坐标求键盘相对 floatCard 的偏移后再平移。
+        int[] kb = new int[2], card = new int[2];
+        keyboard.getLocationInWindow(kb);
+        floatCard.getLocationInWindow(card);
+        float dx = kb[0] - card[0], dy = kb[1] - card[1];
+        android.graphics.RectF b = new android.graphics.RectF(box);
+        b.offset(dx, dy);
+        popupView.update(opts, b, hover, ax + dx, ay + dy);
     }
 
     private TextView outlineChip(String text, int width) {
@@ -1645,43 +2030,44 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         return tv;
     }
 
-    /** 图标芯片：与文字芯片同样的直角描边框，图标按主题色着色。 */
-    private ImageView iconChip(int res, int width) {
-        ImageView iv = new ImageView(this);
-        iv.setImageResource(res);
-        iv.setScaleType(ImageView.ScaleType.CENTER);
-        restyleIconChip(iv, width);
-        return iv;
-    }
-
     private void restyleIconChip(ImageView iv, int width) {
         if (iv == null) return;
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
-        // 177-751/1655：白 / 深灰 #484848 胶囊、圆角 23，无描边，图标用普通字色
-        g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+        // 177-751/1655：胶囊、圆角 23，无描边，图标用普通字色
+        // （2026-12-17 客户要求收起键盘键底色与字母键帽一致，随配色方案动态取 SURF_KEY）
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardKeyCap(this, darkMode));
         g.setCornerRadius(23 * d);
         iv.setColorFilter(darkMode ? 0xFFFFFFFF : 0xFF000000);
         iv.setBackground(g);
         if (width > 0) iv.setMinimumWidth(width);
     }
 
+    /** 收起键的向下无柄箭头：Miuix ChevronBackward 导出的矢量图标（2026-12-16）。 */
+    private Drawable collapseIdleDrawable() {
+        if (collapseIdleDrawable == null) {
+            collapseIdleDrawable = getDrawable(R.drawable.ic_miuix_chevron_down);
+        }
+        return collapseIdleDrawable;
+    }
+
     /**
-     * 品牌圆键换装（2026-11-02，Figma 216-207 / 216-397）：白 / #484848 胶囊、圆角 23，
+     * 品牌圆键换装（2026-11-02，Figma 216-207 / 216-397）：胶囊、圆角 23，
      * 20×17 logo 随深浅色着黑 / 白。
+     * 2026-12-17 客户要求底色与字母键帽一致（SURF_KEY，随键盘配色方案动态变化）。
      */
     private void restyleBrandChip() {
         if (brandChip == null) return;
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
-        g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardKeyCap(this, darkMode));
         g.setCornerRadius(23 * d);
         brandChip.setBackground(g);
         // 设计稿的 logo 是「化」字 + 对勾两层叠出来的，只用 ic_logo 会丢掉对勾；
         // 深色下字层换白色版本。对勾颜色 2026-11-08 按客户要求由品牌青 #05BEC1 改为蓝色 #2E73F3。
         Drawable word = getDrawable(darkMode ? R.drawable.ic_logo_dark : R.drawable.ic_logo);
         Drawable check = getDrawable(R.drawable.ic_logo_check);
-        check.mutate().setTint(0xFF2E73F3);
+        check.mutate().setTint(accentColor());
         brandChip.setImageDrawable(new LayerDrawable(new Drawable[]{word, check}));
         brandChip.setColorFilter(null);
     }
@@ -1703,6 +2089,88 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                 (int) (35 * d), (int) (35 * d));
         lp.setMargins(0, 0, (int) (10 * d), 0);
         shortcutRow.addView(iv, lp);
+    }
+
+    /**
+     * 工具栏滚动容器（2026-12-17）：把 7 颗快捷按钮包进 HorizontalScrollView，
+     * 外套 FrameLayout 叠左右两条渐隐遮罩。宽度不够时按钮可左右拖，
+     * 边缘用与候选栏同色的渐变压住半截按钮，提示两侧还有没露出来的按键。
+     */
+    private void buildShortcutScroll() {
+        float d = getResources().getDisplayMetrics().density;
+        shortcutScroll = new HorizontalScrollView(this);
+        shortcutScroll.setHorizontalScrollBarEnabled(false);
+        shortcutScroll.setVerticalScrollBarEnabled(false);
+        shortcutScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        shortcutScroll.setFillViewport(false);
+        shortcutScroll.setScrollbarFadingEnabled(true);
+        shortcutScroll.addView(shortcutRow, new HorizontalScrollView.LayoutParams(
+                HorizontalScrollView.LayoutParams.WRAP_CONTENT,
+                HorizontalScrollView.LayoutParams.MATCH_PARENT));
+        shortcutScroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> updateShortcutFades());
+
+        shortcutWrap = new FrameLayout(this);
+        shortcutWrap.addView(shortcutScroll, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        int fw = (int) (10 * d);
+        shortcutFadeLeft = new View(this);
+        shortcutFadeRight = new View(this);
+        shortcutFadeLeft.setVisibility(View.GONE);
+        shortcutFadeRight.setVisibility(View.GONE);
+        shortcutWrap.addView(shortcutFadeLeft,
+                new FrameLayout.LayoutParams(fw, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START));
+        shortcutWrap.addView(shortcutFadeRight,
+                new FrameLayout.LayoutParams(fw, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END));
+        // 容器宽度要等布局完成才拿得到，量一次就刷一次遮罩可见性
+        shortcutWrap.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateShortcutFades());
+        // 最后一颗的 10dp 右边距只用于颗间分隔，贴在容器边缘纯属浪费滚动空间，去掉
+        View last = shortcutRow.getChildAt(shortcutRow.getChildCount() - 1);
+        if (last != null && last.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams llp = (LinearLayout.LayoutParams) last.getLayoutParams();
+            llp.rightMargin = 0;
+            last.setLayoutParams(llp);
+        }
+        restyleShortcutFades();
+    }
+
+    /** 遮罩配色（2026-12-17）：靠边一侧是候选栏底色，向内侧渐隐到透明，深浅色随主题。 */
+    private void restyleShortcutFades() {
+        if (shortcutFadeLeft == null) return;
+        int edge = com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode);
+        int clear = edge & 0x00FFFFFF;
+        shortcutFadeLeft.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{edge, clear}));
+        shortcutFadeRight.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{clear, edge}));
+    }
+
+    /** 遮罩显隐：只有内容真的溢出且该侧还有按钮没滚出来时才显示（2026-12-17）。 */
+    private void updateShortcutFades() {
+        if (shortcutScroll == null || shortcutFadeLeft == null) return;
+        View child = shortcutScroll.getChildAt(0);
+        int range = child == null ? 0 : child.getWidth() - shortcutScroll.getWidth();
+        if (range <= 0) {
+            shortcutFadeLeft.setVisibility(View.GONE);
+            shortcutFadeRight.setVisibility(View.GONE);
+            return;
+        }
+        int sx = shortcutScroll.getScrollX();
+        shortcutFadeLeft.setVisibility(sx > 0 ? View.VISIBLE : View.GONE);
+        shortcutFadeRight.setVisibility(sx < range ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * 候选区权重开关（2026-12-17）：工具栏露出时把 candContainer 的权重压到 0，
+     * 整条剩余宽度让给可滚动的快捷行，7 颗按钮才能按屏宽尽量同屏显示；
+     * 回到候选 / 剪切板 / 配平等状态再恢复 1f。
+     */
+    private void setCandContainerWeighted(boolean weighted) {
+        if (candContainer == null) return;
+        LinearLayout.LayoutParams lp =
+                (LinearLayout.LayoutParams) candContainer.getLayoutParams();
+        if (lp == null || lp.weight == (weighted ? 1f : 0f)) return;
+        lp.weight = weighted ? 1f : 0f;
+        candContainer.setLayoutParams(lp);
     }
 
     /** 配平态候选栏胶囊：撤销 / 确认（61×35，圆角 17.5dp，17sp），外边距由调用处按设计稿设置。 */
@@ -1730,14 +2198,14 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         }
         if (balancedUndo != null) {
             SmoothDrawable g = new SmoothDrawable();
-            g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+            g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
             g.setCornerRadius(17.5f * d);
             balancedUndo.setBackground(g);
             balancedUndo.setTextColor(darkMode ? 0xFFFFFFFF : 0xFF000000);
         }
         if (balancedConfirm != null) {
             SmoothDrawable g = new SmoothDrawable();
-            g.setColor(0xFF2E73F3);
+            g.setColor(accentColor());
             g.setCornerRadius(17.5f * d);
             balancedConfirm.setBackground(g);
             balancedConfirm.setTextColor(0xFFFFFFFF);
@@ -1772,24 +2240,28 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
 
     /** 配平态隐藏候选栏原有的左芯片 / 快捷行 / 候选区 / →，品牌圆键与 ⌄ 按设计稿保留。 */
     private void hideOriginalCandBarButtons() {
-        View[] hidden = {pageChip, shortcutRow, candContainer, candMoreFade, candMoreChip};
+        // 2026-12-17 快捷行改由滚动容器 shortcutWrap 呈现，配平态一并收起字体胶囊
+        View[] hidden = {pageChip, shortcutWrap, fontCapsule, candContainer,
+                candMoreFade, candMoreChip};
         for (View v : hidden) {
             if (v != null) v.setVisibility(View.GONE);
         }
+        fontPickerOpen = false;
         if (brandChip != null) brandChip.setVisibility(View.VISIBLE);
         if (collapseChip != null) collapseChip.setVisibility(View.VISIBLE);
     }
 
-    /** 快捷按键配色（2026-11-04）：浅色白底黑图标、深色 #484848 底白图标，圆角 23。 */
+    /** 快捷按键配色（2026-11-04）：圆角 23；2026-12-17 客户要求底色与字母键帽一致
+     *  （SURF_KEY，随深浅色与键盘配色方案动态变化），图标仍取键面主字色。 */
     private void restyleShortcutChips() {
         if (shortcutRow == null) return;
         float d = getResources().getDisplayMetrics().density;
         ImageView[] chips = {shortcutMode, shortcutTheme, shortcutFloat, shortcutIme,
-                shortcutAdjust, shortcutClip};
+                shortcutAdjust, shortcutClip, shortcutFont};
         for (ImageView iv : chips) {
             if (iv == null) continue;
             SmoothDrawable g = new SmoothDrawable();
-            g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+            g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardKeyCap(this, darkMode));
             g.setCornerRadius(23 * d);
             iv.setColorFilter(darkMode ? 0xFFFFFFFF : 0xFF000000);
             iv.setBackground(g);
@@ -1802,17 +2274,148 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             int pad = (int) (8 * d);
             shortcutTheme.setPadding(pad, pad, pad, pad);
         }
+        restyleFontCapsule();
+        restyleShortcutFades();     // 2026-12-17 遮罩跟着候选栏底色换深浅色
+        updateShortcutFades();
     }
 
-    /** 快捷按键行显隐：字母页且没有正在打的字时显示，其余情况（有候选 / 符号页等「返回」态）隐藏。 */
+    /**
+     * 字体选择胶囊（2026-12-17，Figma 370-14 / 370-15）：候选栏内一行——
+     * 「默认字体」+ 4 个拉丁样本（𝗔𝗯𝗰 𝓐𝓫𝓬 𝑨𝒃𝒄 𝐴𝑏𝑐，当前样式 accent 蓝底胶囊高亮）
+     * + 竖分隔线 + ✕ 关闭键，样式选项左侧排开、✕ 钉在最右。
+     */
+    private void buildFontCapsule() {
+        float d = getResources().getDisplayMetrics().density;
+        fontCapsule = new LinearLayout(this);
+        fontCapsule.setOrientation(LinearLayout.HORIZONTAL);
+        fontCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        fontCapsule.setVisibility(View.GONE);
+        LinearLayout.LayoutParams fcLp = new LinearLayout.LayoutParams(
+                0, (int) (35 * d), 1f);
+        fcLp.setMargins((int) (2 * d), 0, (int) (2 * d), 0);
+        fontCapsule.setLayoutParams(fcLp);
+        fontCapsuleItems.clear();
+        for (int i = 0; i < FontStyles.COUNT; i++) {
+            TextView tv = new TextView(this);
+            tv.setText(i == FontStyles.DEFAULT ? "默认字体" : FontStyles.sample(i));
+            tv.setSingleLine(true);
+            tv.setIncludeFontPadding(false);
+            tv.setGravity(Gravity.CENTER);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+            int hpad = (int) (9 * d);
+            tv.setPadding(hpad, 0, hpad, 0);
+            final int idx = i;
+            tv.setOnClickListener(v -> selectFontStyle(idx));
+            attachPressFeedback(tv);
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, (int) (28 * d));
+            ilp.setMargins(0, 0, (int) (5 * d), 0);
+            fontCapsule.addView(tv, ilp);
+            fontCapsuleItems.add(tv);
+        }
+        // 撑开中间空隙，把分隔线与 ✕ 钉到候选栏最右
+        View fs = new View(this);
+        fontCapsule.addView(fs, new LinearLayout.LayoutParams(0, 1, 1f));
+        fontCapsuleDivider = new View(this);
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                Math.max(1, (int) (1 * d)), (int) (16 * d));
+        dlp.setMargins((int) (3 * d), 0, (int) (3 * d), 0);
+        fontCapsule.addView(fontCapsuleDivider, dlp);
+        fontCapsuleClose = new ImageView(this);
+        fontCapsuleClose.setImageResource(R.drawable.ic_close);
+        fontCapsuleClose.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int cpad = (int) (7 * d);
+        fontCapsuleClose.setPadding(cpad, cpad, cpad, cpad);
+        fontCapsuleClose.setOnClickListener(v -> toggleFontPicker());
+        attachPressFeedback(fontCapsuleClose);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                (int) (30 * d), (int) (30 * d));
+        clp.setMargins(0, 0, (int) (5 * d), 0);
+        fontCapsule.addView(fontCapsuleClose, clp);
+        restyleFontCapsule();
+    }
+
+    /** 胶囊配色（2026-12-17）：当前样式 accent 蓝底白字，其余黑 / 白正文色；✕ 与分隔线随深浅色。 */
+    private void restyleFontCapsule() {
+        if (fontCapsule == null) return;
+        float d = getResources().getDisplayMetrics().density;
+        int body = darkMode ? 0xFFFFFFFF : 0xFF000000;
+        for (int i = 0; i < fontCapsuleItems.size(); i++) {
+            TextView tv = fontCapsuleItems.get(i);
+            if (i == fontStyle) {
+                SmoothDrawable g = new SmoothDrawable();
+                g.setColor(accentColor());
+                g.setCornerRadius(14 * d);
+                tv.setBackground(g);
+                tv.setTextColor(0xFFFFFFFF);
+            } else {
+                tv.setBackground(null);
+                tv.setTextColor(body);
+            }
+        }
+        if (fontCapsuleDivider != null) {
+            fontCapsuleDivider.setBackgroundColor(darkMode ? 0x4DFFFFFF : 0x26000000);
+        }
+        if (fontCapsuleClose != null) fontCapsuleClose.setColorFilter(body);
+    }
+
+    /** 字体按钮点按（2026-12-17）：胶囊与快捷按钮行互斥，✕ 同样走这里收起。 */
+    private void toggleFontPicker() {
+        fontPickerOpen = !fontPickerOpen;
+        syncShortcutVisibility();
+        updateCandBarButtons();
+    }
+
+    /** 胶囊内选样式：写入 prefs 持久化并即时刷新高亮与候选栏字形，不关闭胶囊（可连续改选）。 */
+    private void selectFontStyle(int idx) {
+        fontStyle = idx;
+        getSharedPreferences("jhf_settings", Context.MODE_PRIVATE).edit()
+                .putInt("font_style", idx).apply();
+        restyleFontCapsule();
+        // 候选栏已挂着的联想词 / 拼音候选 / 化学式要立刻按新字形重绘（胶囊态候选区虽被
+        // 隐藏，收起胶囊后仍复用这批 View，不重绘就会留旧字形）
+        refreshCandidates();
+    }
+
+    /** 快捷按键行显隐：字母页且没有正在打的字时显示，其余情况（有候选 / 符号页等「返回」态）隐藏。
+     *  2026-12-17 追加字体胶囊互斥：胶囊打开时快捷行与候选区让位，其余状态一来胶囊自动收起。 */
     private void syncShortcutVisibility() {
-        if (shortcutRow == null) return;
+        if (shortcutWrap == null) return;
         boolean backPage = keyboard != null && keyboard.isBackPage();
-        shortcutRow.setVisibility(!backPage && !candInputActive && !clipOpen
-                ? View.VISIBLE : View.GONE);
+        boolean showSmart = kbMode == ChemKeyboardView.MODE_NORMAL
+                && composing.length() == 0 && !smartSuggestions.isEmpty();
+        boolean base = !backPage && !candInputActive && !clipOpen && !showSmart && !reactBalanced;
+        if (fontPickerOpen && !base) fontPickerOpen = false;
+        boolean showRow = base && !fontPickerOpen;
+        shortcutWrap.setVisibility(showRow ? View.VISIBLE : View.GONE);
+        // 2026-12-17 候选区 candContainer 同为权重 1f，快捷行显示时会与它平分剩余宽度
+        // （客户反馈「只剩 3 个功能键」）。这里只把候选区的权重临时降到 0 让它让位，
+        // 不动它的 visibility：快捷行态本就无候选（candInputActive / showSmart 已排除），
+        // 而剪切板、展开候选面板等状态仍由 refreshCandidates 等既有逻辑自行控制。
+        setCandContainerWeighted(!showRow && !fontPickerOpen && !reactBalanced);
+        if (showRow) {
+            shortcutScroll.scrollTo(0, 0);   // 每次露出都从第一颗开始看
+            updateShortcutFades();
+        }
+        if (fontCapsule != null) {
+            boolean wasOpen = fontCapsule.getVisibility() == View.VISIBLE;
+            fontCapsule.setVisibility(fontPickerOpen ? View.VISIBLE : View.GONE);
+            if (fontPickerOpen) {
+                if (candContainer != null) candContainer.setVisibility(View.GONE);
+                if (candMoreFade != null) candMoreFade.setVisibility(View.GONE);
+                if (candMoreChip != null) candMoreChip.setVisibility(View.GONE);
+                if (collapseChip != null) collapseChip.setVisibility(View.GONE);
+            } else if (wasOpen && !reactBalanced) {
+                // 刚收起胶囊才把候选区 / ⌄ 交还给 refreshCandidates / updateCandBarButtons 的既有逻辑
+                if (candContainer != null) candContainer.setVisibility(View.VISIBLE);
+                if (collapseChip != null) collapseChip.setVisibility(View.VISIBLE);
+            }
+        }
     }
 
     /** 按键按压反馈（2026-11-02）：按下变淡、抬手复原，不改常态外观，也不吞掉点击事件。 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    // 本方法只做视觉反馈并返回 false 透传事件，点击仍由 View 自身 onClick 处理。
     private void attachPressFeedback(View v) {
         if (v == null) return;
         v.setOnTouchListener((vv, ev) -> {
@@ -1826,8 +2429,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     private void restyleOutline(TextView tv, int width) {
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
-        // 177-751/1655：白 / #484848 胶囊、圆角 25、字 17dp，无描边
-        g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+        // 177-751/1655：白 / #484848 胶囊、圆角 25、字 17dp，无描边（随配色方案操作键色）
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
         g.setCornerRadius(25 * d);
         tv.setTextColor(darkMode ? 0xFFFFFFFF : 0xFF000000);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
@@ -1842,11 +2445,11 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
         // 187-1873/188-2117：白 / #484848 胶囊、圆角 25，无描边；
-        // 「返回」（符号/数字/工具栏页）蓝字 #2E73F3，字母页「符号」黑字（177-751）
-        g.setColor(darkMode ? 0xFF484848 : Color.WHITE);
+        // 「返回」（符号/数字/工具栏页）随强调色 accentColor()，字母页「符号」黑字（177-751）
+        g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
         g.setCornerRadius(25 * d);
         pageChip.setTextColor(darkMode ? 0xFFFFFFFF
-                : (backPage ? 0xFF2E73F3 : 0xFF000000));
+                : (backPage ? accentColor() : 0xFF000000));
         pageChip.setBackground(g);
         // 2026-11-03（188-2117）：符号 / 数字 / 工具栏页左上统一「返回」75×35 胶囊，
         // 化学与普通两种键盘一致；字母页不再显示这颗文字键，改为圆形品牌键（216-207）。
@@ -1886,23 +2489,23 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         keyboard.setHapticEnabled(haptic);
         // 2026-11-02 长按气泡按 224-12 / 177-1655：蓝格固定 #2E73F3（与设计稿一致）
         if (popupView != null) {
-            popupView.setTheme(darkMode, UiStyle.ACCENT);
+            popupView.setTheme(darkMode, accentColor());
         }
         restylePageChip();
         restyleShortcutChips();
         restyleBalancedChips();
         restyleIconChip(collapseChip, 0);
         composingView.setTextColor(darkMode ? 0x8AFFFFFF : 0xFF8A959B);
-        // 候选栏与键盘同底色（2026-11-09 新配色：浅 #E0E0E0 / 深 #252525），无圆角
+        // 候选栏与键盘同底色（2026-12-13 统一；2026-12-14 随键盘配色方案，无圆角）
         SmoothDrawable barBg = new SmoothDrawable();
-        barBg.setColor(darkMode ? 0xFF252525 : 0xFFE0E0E0);
+        barBg.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode));
         barBg.setCornerRadius(0);
         candBar.setBackground(barBg);
         restyleCandDivider();
         restyleCandMore();
         if (candPanel != null) {
             candPanel.setDark(darkMode);
-            candPanel.setAccent(UiStyle.ACCENT);
+            candPanel.setAccent(accentColor());
         }
         // 候选栏中间不再画输入框底（设计稿只有左右两个胶囊）
         SmoothDrawable ring = new SmoothDrawable();
@@ -1926,7 +2529,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             android.app.Dialog dlg = getWindow();
             Window win = dlg == null ? null : dlg.getWindow();
             if (win == null) return;
-            int bg = darkMode ? 0xFF252525 : 0xFFE0E0E0;
+            int bg = com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(this, darkMode);
             // 2026-12-08：API 35+ 配色 API 失效，导航栏改由键盘根视图背景铺满；低版本仍按原样上色
             com.jhf.jiehuafa.UiStyle.setNavigationBarColor(win, bg);
             com.jhf.jiehuafa.UiStyle.setNavigationBarIconLight(win, !darkMode);
@@ -1934,19 +2537,75 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         }
     }
 
+    /**
+     * 2026-12-13 回车键标签自适应：把输入框 EditorInfo 声明的动作映射为键面文字。
+     *
+     * 2026-12-15 按 AOSP 规范修正（EditorInfo 文档 + LatinIME
+     * InputTypeUtils#getImeOptionsActionIdFromEditorInfo 的判定顺序）：
+     *   ① EditorInfo.actionLabel 非空（应用自定义动作文字）时原样显示；
+     *   ② imeOptions 带 IME_FLAG_NO_ENTER_ACTION(0x40000000) 时**忽略 action**、回车即换行。
+     *      EditorInfo 文档明确：TextView 会为多行输入框自动置该位。QQ 等多行聊天输入框
+     *      正是「DONE/SEND + NO_ENTER_ACTION」的组合，之前直接取 MASK_ACTION 才会把
+     *      本该换行的回车键显示成「完成」；
+     *   ③ 否则按 action 映射：前往 / 搜索 / 发送 / 下一步 / 完成 / 上一步；
+     *      IME_ACTION_NONE 表示无动作，即换行；
+     *   ④ UNSPECIFIED（应用未声明）按多行 / 单行回退「换行 / 前往」（业界惯例）。
+     * 实际行为不变，仍是 KEYCODE_ENTER，由编辑器按 imeOptions 响应发送/搜索等。
+     */
+    private static String enterLabelFor(EditorInfo info) {
+        // ① 应用自定义动作文字优先（如「发送给 XXX」）
+        if (info.actionLabel != null && info.actionLabel.length() > 0) {
+            return info.actionLabel.toString();
+        }
+        // ② 多行输入框（TextView 自动置位）：回车键必须是换行，不显示 action 文字
+        if ((info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0) return "换行";
+        // ③ 标准 action 映射
+        switch (info.imeOptions & EditorInfo.IME_MASK_ACTION) {
+            case EditorInfo.IME_ACTION_GO: return "前往";
+            case EditorInfo.IME_ACTION_SEARCH: return "搜索";
+            case EditorInfo.IME_ACTION_SEND: return "发送";
+            case EditorInfo.IME_ACTION_NEXT: return "下一步";
+            case EditorInfo.IME_ACTION_DONE: return "完成";
+            case EditorInfo.IME_ACTION_PREVIOUS: return "上一步";
+            case EditorInfo.IME_ACTION_NONE: return "换行";
+            default: break;
+        }
+        // ④ 未声明动作：多行文本判定（TYPE_CLASS_TEXT(0x1) + TYPE_TEXT_FLAG_MULTI_LINE(0x2000)）
+        // （直接用常量值：部分 SDK 桩里 InputType 常量解析不稳定。）
+        boolean multiline = (info.inputType & 0x000000FF) == 0x00000001
+                && (info.inputType & 0x00002000) != 0;
+        return multiline ? "换行" : "前往";
+    }
+
+    /**
+     * 每次呼出入口：顶层异常边界（2026-12-14）。
+     * 这里串了主题、键盘模式、布局落位多条链路，任一环节异常都会终止进程。
+     */
     @Override
     public void onStartInputView(EditorInfo info, boolean restarting) {
+        try {
+            applyStartInputView(info);
+        } catch (Throwable t) {
+            android.util.Log.e(TAG, "onStartInputView 失败，键盘保持上一次状态", t);
+        }
+    }
+
+    /** 原 onStartInputView 方法体（异常边界见入口方法）。 */
+    private void applyStartInputView(EditorInfo info) {
         loadPrefs();
         // 2026-11-05 新一次输入一律从空状态开始：上一次会话可能已被焦点切换 / 弹窗 /
         // 应用切换打断，内核组合区与九键数字缓冲还留着旧字符，必须先清掉
         discardPendingInput();
         if (keyboard != null) {
             applyTheme();
+            // 2026-12-13 回车键标签自适应：按输入框声明的 imeOptions 显示
+            // 发送 / 搜索 / 前往 / 完成 / 下一步 / 上一步 / 换行
+            keyboard.setEnterLabel(enterLabelFor(info));
             // 候选字界面是「与键盘互斥」的一次性展开：换输入框时一律先收回键盘
             closeCandPanel();
             // 键盘模式偏好可能在主界面改过：每次呼出都重新下发并复位组合区
             applyKeyboardMode();
-            // 2026-10-29 每次呼出都回到默认坐标：拖动过的浮窗位置不跨输入框保留
+            // 每次呼出重新落位：有保存位置用保存值（2026-12-12 位置持久化），否则默认坐标
             floatPositioned = false;
             applyLayoutMode();
         }
@@ -1961,6 +2620,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     @Override
     public void onFinishInputView(boolean finishingInput) {
         discardPendingInput();
+        dismissReactionOverlay();
         super.onFinishInputView(finishingInput);
     }
 
@@ -2025,7 +2685,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             composing.setLength(0);
             updateComposition();
         }
-        ic.commitText(text, 1);
+        ic.commitText(FontStyles.apply(fontStyle, text), 1);   // 2026-12-17 配平方程式字形跟随胶囊
         clearSuggestions();
     }
 
@@ -2050,22 +2710,39 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             onCharNormal(s, ic);
             return;
         }
+        // 2026-12-19 化学键盘字母页新增「123」键：数字页与普通输入法一致，键帽字符（数字 /
+        // 运算符 / 小数点 / 斜杠等）直接上屏，不再把数字按质量数开头送进组合区；
+        // 切入数字页时若仍有未确认的组合区，先原样上屏再直出。
+        if (keyboard != null && keyboard.isNumberPage()) {
+            suggestSymbols.clear();
+            clearShiftOnce();
+            if (composing.length() > 0) commitRawTypedInput(ic);
+            ic.commitText(s, 1);
+            return;
+        }
         suggestSymbols.clear();   // 重新输入后，上一次上屏的 ↓/↑/离子联想作废
         if (s.length() == 1 && ((s.charAt(0) >= 'A' && s.charAt(0) <= 'Z')
                 || (s.charAt(0) >= 'a' && s.charAt(0) <= 'z'))) {
             char ch = s.charAt(0);
             if (pinyinMode) {
+                if (shiftOn && !shiftHeld) {
+                    // 2026-12-19 化学拼音模式下大写键失效修复：仅接下来第一个字母以大写直出，
+                    // 不进拼音组合区；输出后立刻恢复未触发状态（后续字母不再大写）。
+                    clearShiftOnce();
+                    if (composing.length() > 0) commitRawTypedInput(ic);
+                    ic.commitText(FontStyles.apply(fontStyle,
+                            String.valueOf(Character.toUpperCase(ch))), 1);
+                    return;
+                }
                 composing.append(Character.toLowerCase(ch));
             } else {
                 composing.append(caseFor(ch));
                 // 点按 Shift 只生效一次：输出一个字母后立刻恢复默认大小写（2026-10-25）
-                if (shiftOn && !shiftHeld) {
-                    shiftOn = false;
-                    keyboard.setShiftOn(false);
-                }
+                clearShiftOnce();
             }
             updateComposition();
         } else {
+            clearShiftOnce();   // 2026-12-19 非字母字符按完即复位一次性大写，避免残留到下一个字母
             // 直通模式下数字可以开头进入组合区（2026-10-27）：用于同位素质量数，
             // 如 2H → ²H、14C → ¹⁴C、235U → ²³⁵U；拼音模式数字仍直接上屏。
             // 符号页「角标」的上标数字也按数字处理，用户点 ² 再打 H 就能得到 ²H。
@@ -2100,9 +2777,13 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
      */
     private void onCharNormal(String s, InputConnection ic) {
         if (s == null || s.isEmpty()) return;
+        // 2026-12-16 英文模式输出半角标点：普通键盘所有字符（字母页 / 符号页 / 数字页 / 九键）
+        // 都从这里进来，全角→半角在这里做一次即可覆盖；中文与化学模式的取舍见 punctForOutput。
+        s = punctForOutput(s);
         // 2026-11-07 数字页的键帽就是字符本身：直接上屏，不能再交给九键 T9 逻辑
         // （原来 2-9 会被送进 processT9Key，键帽显示数字但实际还在中文组合区）
         if (keyboard != null && keyboard.isNumberPage()) {
+            clearShiftOnce();   // 2026-12-19 数字页按完复位一次性大写
             if (composing.length() > 0) commitRawTypedInput(ic);
             if (ic != null) ic.commitText(s, 1);
             return;
@@ -2116,6 +2797,16 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         if (letter) {
             char ch = Character.toLowerCase(s.charAt(0));
             if (pinyinMode) {
+                if (shiftOn && !shiftHeld) {
+                    // 2026-12-19 中文（拼音）输入大写键失效修复：仅接下来第一个字母以大写英文直出，
+                    // 不进拼音组合区；输出后立刻恢复未触发状态（后续字母恢复小写/拼音）。
+                    clearShiftOnce();
+                    if (composing.length() > 0) commitRawTypedInput(ic);
+                    ic.commitText(FontStyles.apply(fontStyle,
+                            String.valueOf(Character.toUpperCase(s.charAt(0)))), 1);
+                    triggerSmartAssociation(ic);
+                    return;
+                }
                 if (rimeReady) {
                     rimeKey(ch, ic);      // 全拼 / 双拼统一走 Rime
                 } else {
@@ -2125,14 +2816,16 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                 }
             } else {
                 char out = (shiftOn || shiftHeld) ? Character.toUpperCase(ch) : ch;
-                ic.commitText(String.valueOf(out), 1);
-                if (shiftOn && !shiftHeld) {
-                    shiftOn = false;
-                    keyboard.setShiftOn(false);
-                }
+                // 2026-12-17 字体胶囊：非默认样式时把上屏字母换成对应拉丁字形（FontStyles）
+                ic.commitText(FontStyles.apply(fontStyle, String.valueOf(out)), 1);
+                clearShiftOnce();
+                // 2026-12-15 英文直出不进组合区、不调 updateComposition，缺失「组合区非空→空」
+                // 这一边沿，联想从未触发。此处按当前光标前文主动跑一次英文 Trie 前缀补全。
+                triggerSmartAssociation(ic);
             }
             return;
         }
+        clearShiftOnce();   // 2026-12-19 标点 / 数字 / 符号按完即复位一次性大写
         // 标点 / 数字 / 符号：先把未上屏的拼音原样上屏，再直出该字符
         if (composing.length() > 0) {
             if (rimeReady) {
@@ -2148,6 +2841,9 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             updateComposition();
         }
         ic.commitText(s, 1);
+        // 2026-12-15 英文标点后同样补一次联想触发（"hello," → 预测下一词）。
+        // 中文拼音模式下上面 updateComposition 的边沿触发已跑过，这次因 pinyinMode 不放宽而直接返回，无额外开销。
+        triggerSmartAssociation(ic);
     }
 
     /**
@@ -2156,6 +2852,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
      */
     private void onCharT9(String s, InputConnection ic) {
         suggestSymbols.clear();
+        // 2026-12-16 九键有两条入口：onCharNormal 转进来（已转换过，此处幂等）与左栏标点卡
+        // onT9RailItem 直接调用（T9_RAIL_PUNCT 是「，。？！」全角），后者必须在这里补一次转换。
+        s = punctForOutput(s);
+        clearShiftOnce();   // 2026-12-19 九键按下任意键即复位一次性大写（九键无单字母大写语义，避免状态残留）
         if (s.length() == 1) {
             char c = s.charAt(0);
             if (c >= '2' && c <= '9') {
@@ -2179,7 +2879,60 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                 updateComposition();
             }
         }
-        if (ic != null) ic.commitText(s, 1);
+        if (ic != null) {
+            ic.commitText(FontStyles.apply(fontStyle, s), 1);   // 2026-12-17 字体样式（仅 ASCII 字母生效）
+            // 2026-12-15 九键英文直出同样不进组合区，补一次联想触发（内部按模式与
+            // 末尾字符过滤，中文标点等场景自然不触发）
+            triggerSmartAssociation(ic);
+        }
+    }
+
+    /**
+     * 普通键盘字符出口的标点形态（2026-12-16）：英文模式（pinyinMode = false）输出半角，
+     * 中文模式原样返回；化学模式不经此处（onChar 已按 kbMode 分流到自己的直通语义）。
+     */
+    private String punctForOutput(String s) {
+        if (s == null || s.isEmpty() || pinyinMode) return s;
+        if (kbMode != ChemKeyboardView.MODE_NORMAL) return s;
+        return punctToHalfWidth(s);
+    }
+
+    /**
+     * 全角标点 → 半角标点（2026-12-16，唯一映射表）：只映射标点，
+     * 字母、数字、上下标数字与化学符号（° ² ⁺ ⇌ ← 等）一律不动。
+     * 「、」中文特有，英文语境按逗号输出；「…」展开为三个半角点。
+     */
+    private static String punctToHalfWidth(String s) {
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '，': c = ','; break;
+                case '。': c = '.'; break;
+                case '？': c = '?'; break;
+                case '！': c = '!'; break;
+                case '；': c = ';'; break;
+                case '：': c = ':'; break;
+                case '、': c = ','; break;
+                case '（': c = '('; break;
+                case '）': c = ')'; break;
+                case '【': c = '['; break;
+                case '】': c = ']'; break;
+                case '《': c = '<'; break;
+                case '》': c = '>'; break;
+                case '“':
+                case '”': c = '"'; break;
+                case '‘':
+                case '’': c = '\''; break;
+                case '～': c = '~'; break;
+                case '…':
+                    sb.append("...");
+                    continue;
+                default: break;
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     /**
@@ -2204,7 +2957,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         suggestSymbols.clear();
         clearAppComposing(ic, composing.toString());
         composing.setLength(0);
-        if (!raw.isEmpty()) ic.commitText(raw, 1);
+        if (!raw.isEmpty()) ic.commitText(FontStyles.apply(fontStyle, raw), 1);
         updateComposition();
     }
 
@@ -2218,6 +2971,16 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         shiftHeld = held;
         shiftOn = held;
         if (keyboard != null) keyboard.setShiftOn(held);
+    }
+
+    /**
+     * 一次性大写复位（2026-12-19）：点按大写键后只对接下来第一个按下的字符生效，
+     * 输出或按下后调用本方法清掉状态与键面高亮；长按「按住大写」由 shiftHeld 控制，不受影响。
+     */
+    private void clearShiftOnce() {
+        if (!shiftOn || shiftHeld) return;
+        shiftOn = false;
+        if (keyboard != null) keyboard.setShiftOn(false);
     }
 
     /**
@@ -2257,6 +3020,23 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     @Override
     public void onPageChanged() {
         if (keyboard != null && pageChip != null) restylePageChip();
+        // 临时排查日志（2026-12-19，数字页顶部坐标对比用，结论确认后删除）：
+        // 切页一帧后打印卡片各段实际高度，用于确认差异在键帽排版还是候选栏 / 宿主高度
+        if (keyboard != null && keyboard.isNumberPage()) {
+            inputHost.post(() -> android.util.Log.i("JHF_GEOM", "host kbMode=" + kbMode
+                    + " layout=" + kbLayout + " candBarH=" + (candBar == null ? -1 : candBar.getHeight())
+                    + " candVis=" + (candBar == null ? -1 : candBar.getVisibility())
+                    + " kbH=" + keyboard.getHeight() + " cardH=" + floatCard.getHeight()
+                    + " hostH=" + inputHost.getHeight() + " hostMinH=" + inputHost.getMinimumHeight()));
+        }
+    }
+
+    /** 数字页计算器（2026-12-19）：式子 / 结果变化 → 刷新候选栏芯片。 */
+    @Override
+    public void onCalcChanged(String expr, String result) {
+        calcExpr = expr == null ? "" : expr;
+        calcResult = result;
+        refreshCandidates();
     }
 
     /** 配平态变化（2026-11-08）：候选栏在「撤销 / 确认」与原有按钮之间切换。 */
@@ -2264,6 +3044,89 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     public void onReactionStateChanged(boolean balanced) {
         reactBalanced = balanced;
         syncReactionButtons();
+    }
+
+    /**
+     * 自动模式反应栏展开（2026-12-15）：先把输入窗口一次性撑高一行，
+     * 键盘卡片随后逐帧生长就只发生在窗口内部，不会每帧触发 IME 窗口重排（键帽抽搐的根因）。
+     * 浮窗模式的窗口本身就是全屏，不需要也不能靠最小高度撑高，直接返回 false 走瞬变。
+     */
+    @Override
+    public boolean onChemAutoBarExpand(float rowH) {
+        if (inputHost == null || kbLayout == ChemKeyboardView.LAYOUT_FLOAT) return false;
+        int h = inputHost.getHeight();
+        if (h <= 0) return false;
+        if (autoGrowBaseH < 0) {
+            // 未撑高时当前窗口高度可能已经含反应栏（开启稳态），先扣掉它才是「不含反应栏」的基准
+            float curBar = keyboard != null ? keyboard.getAutoBarHeight() : 0f;
+            autoGrowBaseH = Math.max(1, h - (int) Math.ceil(curBar));
+        }
+        // 向上取整：窗口略高于卡片即可，宁可多 1px 也不要因取整导致卡片比窗口高、又触发一次 resize
+        int target = autoGrowBaseH + (int) Math.ceil(rowH);
+        if (inputHost.getMinimumHeight() != target) {
+            inputHost.setMinimumHeight(target);
+            inputHost.requestLayout();
+        }
+        return true;
+    }
+
+    /** 自动模式反应栏已收起：恢复输入窗口原有高度。 */
+    @Override
+    public void onChemAutoBarCollapsed() {
+        if (inputHost == null) return;
+        autoGrowBaseH = -1;
+        inputHost.setMinimumHeight(kbLayout == ChemKeyboardView.LAYOUT_FLOAT
+                ? displaySize().y : 1);
+        inputHost.requestLayout();
+    }
+
+    /**
+     * 反应选择浮层（2026-12-15）：反射创建 Miuix ComposeView（ReactionPicker.kt），
+     * 加到 inputHost 铺满宿主——与 ResizeOverlay / ClipPanel 同模式，是键盘窗口的一部分，
+     * 不是独立 Dialog 窗口，没有 IME token / focus / dim 问题。
+     * 反射失败（build.cmd 不含 Kotlin）时返回 false，键盘侧回退 AlertDialog。
+     */
+    @Override
+    public boolean showReactionPicker(String[] items,
+                                      android.content.DialogInterface.OnClickListener onPick) {
+        if (inputHost == null) return false;
+        try {
+            Class<?> cls = Class.forName("com.jhf.jiehuafa.ime.ReactionPicker");
+            java.lang.reflect.Method create = cls.getMethod("createOverlay",
+                    android.content.Context.class, String[].class, boolean.class,
+                    android.content.DialogInterface.OnClickListener.class, Runnable.class);
+            // 先清旧浮层（重复触发「发生反应」时不叠加）
+            dismissReactionOverlay();
+            View overlay = (View) create.invoke(null, this, items, darkMode,
+                    onPick, (Runnable) this::dismissReactionOverlay);
+            reactionOverlay = overlay;
+            reactionPickerShowing = true;
+            inputHost.addView(overlay, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            // 浮层盖在键盘上方，消费触摸；刷新触摸区域（浮窗时扩到全屏让遮罩可点）
+            overlay.setClickable(true);
+            inputHost.requestLayout();
+            return true;
+        } catch (Throwable e) {
+            android.util.Log.w(TAG, "Miuix 反应浮层创建失败，回退 AlertDialog", e);
+            dismissReactionOverlay();
+            return false;
+        }
+    }
+
+    /** 移除反应选择浮层并销毁 Compose 生命周期（幂等）。 */
+    private void dismissReactionOverlay() {
+        reactionPickerShowing = false;
+        if (reactionOverlay == null) return;
+        View v = reactionOverlay;
+        reactionOverlay = null;
+        if (v.getParent() == inputHost) inputHost.removeView(v);
+        try {
+            Class<?> cls = Class.forName("com.jhf.jiehuafa.ime.ReactionPicker");
+            cls.getMethod("destroyOverlay", View.class).invoke(null, v);
+        } catch (Throwable ignored) {
+        }
+        if (inputHost != null) inputHost.requestLayout();
     }
 
     /**
@@ -2342,6 +3205,15 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         if (kbMode == ChemKeyboardView.MODE_NORMAL && onActionNormal(action, ic)) return;
         switch (action) {
             case ChemKeyboardView.ACT_SPACE:
+                if (keyboard != null && keyboard.isChemAutoMode()) {
+                    // 自动模式：空格确认当前反应物芯片（与蓝色加号一致）；
+                    // 组合区为空时无动作，不往应用输入框写空格
+                    if (composing.length() > 0) {
+                        keyboard.addReactionSlot(composing.toString());
+                        clearComposing();
+                    }
+                    break;
+                }
                 if (pinyinMode && current != null && !current.isEmpty()) {
                     commitCandidate(current.get(0));
                 } else if (composing.length() > 0) {
@@ -2464,6 +3336,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                     commitRawTypedInput(ic);
                 } else {
                     ic.commitText(" ", 1);
+                    // 2026-12-15 英文字母直出不进组合区，敲完整词后按空格没有「组合区非空→空」
+                    // 边沿，triggerSmartAssociation 从不被调用，故英文整词后永远联想不到下一词。
+                    // 这里补一次触发（内部按 kbMode / pinyinMode / 末尾字符过滤，中文与化学模式不受影响）。
+                    triggerSmartAssociation(ic);
                 }
                 return true;
             case ChemKeyboardView.ACT_ENTER:
@@ -2486,6 +3362,16 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
                     }
                 } else {
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+                    // 2026-12-15 直出退格后联想不跟随：英文字母已上屏、不在组合区，删一个字母
+                    // 既没有「组合区非空→空」这条边沿，也没人刷新联想，候选栏一直留着删除前的旧词
+                    // （clearSuggestions 只清化学联想符号，管不到 smartSuggestions）。
+                    // 2026-12-15 长按删除抽搐：原先每次退格都「清空联想 → refreshCandidates
+                    // （此时 smartSuggestions 为空，快捷行露出）→ 请求 → 回调回来又隐藏快捷行」，
+                    // 长按连发退格让这两态高频交替，候选栏不断在快捷行与候选间跳。
+                    // 改为防抖：退格期间不动候选、也不预先清空，停止删除后延迟一次统一重算，
+                    // 由回调一次性替换候选；前文不再满足触发条件时才清空（见 clearSmartSuggestions）。
+                    mainHandler.removeCallbacks(smartAssocAfterBackspace);
+                    mainHandler.postDelayed(smartAssocAfterBackspace, SMART_ASSOC_BACKSPACE_DELAY_MS);
                 }
                 return true;
             case ChemKeyboardView.ACT_LANG:
@@ -2520,7 +3406,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         if (ic == null) return;
         // 2026-11-05 先撤应用侧预编辑，再上屏，避免拼音 / 数字串残留在输入框里
         clearAppComposing(ic, composing.toString());
-        ic.commitText(text, 1);
+        // 2026-12-17 字体胶囊：联想 / 候选上屏的英文词按当前样式转换（中文原样）
+        ic.commitText(FontStyles.apply(fontStyle, text), 1);
         composing.setLength(0);
         if (rimeReady) {
             try {
@@ -2544,6 +3431,12 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             if (composing.length() == 0) ic.finishComposingText();
             else ic.setComposingText(composing.toString(), 1);
         }
+        // 智能联想（A 方案）：组合区从非空变空 = 刚上屏，触发一次下一词预测
+        boolean nowHasContent = composing.length() > 0;
+        if (prevComposingHasContent && !nowHasContent) {
+            triggerSmartAssociation(ic);
+        }
+        prevComposingHasContent = nowHasContent;
         refreshCandidates();
         // 自动配平模式的反应栏需要跟随组合区实时刷新
         if (auto) keyboard.invalidate();
@@ -2554,12 +3447,24 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         candExpanded.removeAllViews();
         current = null;
         boolean hasComposing = composing.length() > 0;
+        // 智能联想（A 方案）：开始输入（组合区非空）时旧联想作废，取消在途推理避免回填
+        if (hasComposing) {
+            if (!smartSuggestions.isEmpty()) smartSuggestions.clear();
+            com.jhf.jiehuafa.association.AssociationInjector.cancel();
+        }
         // 候选栏两颗控制键跟输入状态走（2026-11-02）：打字中 → 出现、⌄ 变 ✕；空组合区 → 反向复原
         updateCandBarButtons();
         // 2026-11-02 候选栏纯净显示：不回显已输入的拼音（预编辑文本由应用侧输入框自己显示），
         // 候选栏与候选字界面里只出现候选词本身，不再出现任何拼音字符/片段/标注。
         composingView.setVisibility(View.GONE);
         composingView.setText("");
+
+        // 数字页计算器（2026-12-19）：有有效结果时候选栏只显示「式子 = 结果」芯片，
+        // 点击芯片上屏结果并清空式子；式子不完整 / 除零（result=null）时走原有候选逻辑。
+        if (calcResult != null && !calcExpr.isEmpty()) {
+            candList.addView(makeCalcChip());
+            return;
+        }
 
         if (kbMode == ChemKeyboardView.MODE_NORMAL) {
             refreshNormalCandidates(hasComposing);
@@ -2613,6 +3518,11 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
 
     /** 普通输入法候选：拼音模式下列出中文词；英文直出与空组合区不出候选。 */
     private void refreshNormalCandidates(boolean hasComposing) {
+        // 智能联想（A 方案）：普通模式（中/英）、组合区为空时展示联想候选
+        if (!hasComposing && !smartSuggestions.isEmpty()) {
+            renderSmartChips();
+            return;
+        }
         if (!hasComposing || !pinyinMode) return;
         if (rimeReady) {
             if (candBarTexts.isEmpty()) resetCandBarToCurrentPage();
@@ -2703,13 +3613,29 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         if (candPanel == null || candPanelOpen
                 || kbMode != ChemKeyboardView.MODE_NORMAL) return;
         float d = getResources().getDisplayMetrics().density;
-        int h = keyboard.getHeight();
-        if (h <= 0) h = (int) (280 * d);
-        // 候选栏会一起隐藏，把它的高度补给面板，整张卡片高度才不跳
-        if (candBar != null && candBar.getHeight() > 0) h += candBar.getHeight();
-        // 分割线也一起隐藏，同样补给面板（否则展开时整卡会矮 1dp）
+        // 2026-12-16 客户反馈展开候选界面后整卡高度与「键盘调节」后的键盘不一致：
+        // 面板高度必须等于「当前真实键盘高 + 候选栏高 + 分割线高」。原实现取 keyboard.getHeight()，
+        // 但键盘调节改的是 ChemKeyboardView 内部的 userScaleH（只 invalidate + 重测），
+        // 在「调完立刻展开」的时序下 getHeight() 可能还是上一轮布局的旧值，于是面板比其它界面矮/高。
+        // 改法：优先取 kbSlot 的实测高度（它由键盘真实撑起，调节后一定同步），
+        // 取不到再退回 keyboard.getHeight()，最后才用布局同一套公式换算，不再有固定 dp 兜底。
+        int h = 0;
+        if (kbSlotRef != null && kbSlotRef.getHeight() > 0) {
+            h = kbSlotRef.getHeight();
+        } else if (keyboard != null && keyboard.getHeight() > 0) {
+            h = keyboard.getHeight();
+        } else if (keyboard != null) {
+            float base = keyboard.standardHeightPx();
+            float ratio = activeLayout() == ChemKeyboardView.LAYOUT_FLOAT ? floatHRatio : kbHeight;
+            h = Math.round(base * ratio);
+        }
+        // 候选栏会一起隐藏，把它的高度补给面板，整张卡片高度才不跳（未测量时取测量值）
+        if (candBar != null) {
+            h += candBar.getHeight() > 0 ? candBar.getHeight() : candBar.getMeasuredHeight();
+        }
+        // 分割线也一起隐藏，同样补给面板（未测量时按 1dp 计，与 nonKeyboardHeightPx 同规则）
         if (candDivider != null && candDivider.getVisibility() == View.VISIBLE) {
-            h += candDivider.getHeight();
+            h += Math.max(candDivider.getHeight(), Math.max(1, (int) d));
         }
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) candPanel.getLayoutParams();
         lp.height = h;
@@ -2799,30 +3725,346 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         syncShortcutVisibility();
     }
 
-    // ---- 键盘调节编辑态（2026-11-04，249-204 浅色 / 249-394 深色）----
+    // ---- 键盘调节编辑态（2026-12-12，ResizeOverlay，移植 CyIME 尺寸与位置面板）----
 
     private void showAdjustOverlay() {
-        if (adjustOverlay == null || floatCard == null) return;
+        if (resizeOverlay == null || floatCard == null || inputHost == null) return;
         if (candPanelOpen) closeCandPanel();
         if (clipOpen) closeClipPanel();
-        adjustOverlay.begin(kbLeft, kbWidth, kbHeight);
-        adjustOverlay.setVisibility(View.VISIBLE);
-        adjustOverlay.bringToFront();
-    }
-
-    private void hideAdjustOverlay() {
-        if (adjustOverlay != null) adjustOverlay.setVisibility(View.GONE);
+        // 快照：取消时整体恢复（含平铺几何、悬浮几何、布局模式与悬浮像素位置）
+        snapLayout = kbLayout;
+        snapKbLeft = kbLeft;
+        snapKbWidth = kbWidth;
+        snapKbHeight = kbHeight;
+        snapKbGap = kbGapDp;
+        snapFloatW = floatWidthDp;
+        snapFloatH = floatHRatio;
+        snapFloatX = floatOffsetXDp;
+        snapFloatB = floatBottomDp;
+        snapFloatAlpha = floatAlpha;
+        snapFloatRot = floatRotation;
+        snapFloatPosSaved = floatPosSaved;
+        snapFloatX2 = floatX;
+        snapFloatY2 = floatY;
+        hasRectBeforeSplit = false;
+        hasRectBeforeFloat = false;
+        adjusting = true;
+        adjustMode = kbLayout;
+        // 调节时宿主全屏（CyIME usesFullKeyboardHost：floating || resizing），面板可放在键盘外
+        inputHost.setMinimumHeight(displaySize().y);
+        resizeOverlay.setColors(darkMode, accentColor());
+        inputHost.requestLayout();
+        awaitAdjustLayout();
     }
 
     /**
-     * 卡片内容真实高度（抓手 + 候选栏 + 分割线 + 键盘），供调节浮层测量使用。
-     * 用 cardColumn 的实测高度而不是 floatCard 的高度：floatCard 高度会包含浮层自身，
-     * 若拿它回填会形成「浮层越高 → 卡片越高 → 浮层更高」的死锁，键盘顶部将无法跟随拖动。
+     * 等宿主真正撑满全屏后再落框（2026-12-15）。
+     *
+     * 不能用 inputHost.post：普通 Handler 消息可能赶在 requestLayout 的 traversal 之前
+     * 执行，那时宿主还是「一张卡片高」，currentAdjustRect 反算出的 rect.top ≈ 0；
+     * ResizeOverlay.applyBegin 一旦用这份坐标落框就把 pendingBegin 消耗掉，随后真正
+     * 全屏触发的 onSizeChanged 会直接 return，框和卡片于是永久停在屏幕顶部。
+     * onPreDraw 必定在本次 layout 之后回调，getHeight() 拿到的一定是新值。
      */
-    private int cardContentHeight() {
-        if (cardColumn == null) return 0;
-        int h = cardColumn.getMeasuredHeight();
-        return h > 0 ? h : cardColumn.getHeight();
+    private void awaitAdjustLayout() {
+        if (inputHost == null) return;
+        inputHost.getViewTreeObserver().addOnPreDrawListener(
+                new android.view.ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        if (!adjusting || inputHost == null || resizeOverlay == null
+                                || floatCard == null) {
+                            remove();
+                            return true;
+                        }
+                        // 宿主尚未撑开（仍与卡片等高）就再等一帧
+                        if (inputHost.getHeight() <= floatCard.getHeight()) return true;
+                        remove();
+                        resizeOverlay.begin(adjustMode, currentAdjustRect(),
+                                floatAlpha, floatRotation);
+                        return true;
+                    }
+
+                    private void remove() {
+                        if (inputHost != null) {
+                            inputHost.getViewTreeObserver().removeOnPreDrawListener(this);
+                        }
+                    }
+                });
+    }
+
+    private void hideAdjustOverlay() {
+        adjusting = false;
+        if (resizeOverlay != null) resizeOverlay.setVisibility(View.GONE);
+    }
+
+    /** 当前调节生效的布局模式：预览期间由浮层驱动，正常态就是 kbLayout。 */
+    private int activeLayout() {
+        return adjusting ? adjustMode : kbLayout;
+    }
+
+    private float density() {
+        return getResources().getDisplayMetrics().density;
+    }
+
+    private int adjustHostW() {
+        int w = inputHost != null ? inputHost.getWidth() : 0;
+        return w > 0 ? w : displaySize().x;
+    }
+
+    private int adjustHostH() {
+        return hostHeight();
+    }
+
+    /** 卡片里除键盘外的高度：候选栏 + 1dp 分割线，悬浮再加 20dp 抓手。 */
+    private float nonKeyboardHeightPx(int mode) {
+        float h = 0f;
+        if (candBar != null) {
+            h = candBar.getHeight() > 0 ? candBar.getHeight() : candBar.getMeasuredHeight();
+        }
+        h += Math.max(1, (int) density());
+        if (mode == ChemKeyboardView.LAYOUT_FLOAT) h += GRIP_DP * density();
+        return h;
+    }
+
+    /**
+     * 当前键盘矩形 → 调节框。固定/分体模式：rect 不含底部留白——rect.bottom = 宿主底 - gap，
+     * rect.height = 候选栏 + 键盘高；整框上下移动时 rect 高度不变，只改 gap，键盘高度不被牵连。
+     * 悬浮模式：rect = 整张卡片（抓手 + 候选栏 + 键盘），无 gap。
+     */
+    private android.graphics.RectF currentAdjustRect() {
+        float d = density();
+        float w = adjustHostW(), h = adjustHostH();
+        if (adjustMode == ChemKeyboardView.LAYOUT_FLOAT && floatCard.getWidth() > 0) {
+            adjustRect.set(floatCard.getLeft(), floatCard.getTop(),
+                    floatCard.getLeft() + floatCard.getWidth(),
+                    floatCard.getTop() + floatCard.getHeight());
+            return adjustRect;
+        }
+        float gap = kbGapDp * d;
+        float cardH = nonKeyboardHeightPx(adjustMode)
+                + (keyboard != null ? keyboard.getHeight() : 0);   // 不含 gap
+        float left = kbLeft * w;
+        adjustRect.set(left, h - gap - cardH, left + kbWidth * w, h - gap);
+        return adjustRect;
+    }
+
+    /** 框高 → 键盘纵向比例：rect.height 减候选栏 / 抓手即键盘内容高（gap 不在 rect 内）。 */
+    private float ratioForRect(android.graphics.RectF rect, int mode) {
+        if (keyboard == null) return 1f;
+        float base = keyboard.standardHeightPx();
+        if (base <= 0) return 1f;
+        float content = rect.height() - nonKeyboardHeightPx(mode);
+        return Math.max(0.5f, Math.min(1.8f, content / base));
+    }
+
+    /** 切到目标模式前先把键盘紧凑比例切换过去，否则 standardHeightPx 取到旧模式基准，
+     *  算出来的矩形高度会错（切悬浮变高、切回固定变扁）。preview 里会再设一次相同值，幂等。 */
+    private void ensureCompactForMode(int mode) {
+        if (keyboard == null) return;
+        keyboard.setCompactScale(mode == ChemKeyboardView.LAYOUT_FLOAT ? floatCompactScale() : 1f);
+    }
+
+    /** 预览落地：只改内存与布局，不写偏好；完成 / 取消再统一处理。 */
+    private void previewAdjust(android.graphics.RectF rect, int mode, float opacity, float rotation) {
+        if (!adjusting || keyboard == null || floatCard == null) return;
+        adjustMode = mode;
+        float d = density();
+        float w = adjustHostW(), h = adjustHostH();
+        keyboard.setLayoutMode(mode);
+        keyboard.setCompactScale(mode == ChemKeyboardView.LAYOUT_FLOAT ? floatCompactScale() : 1f);
+        if (gripBar != null) gripBar.setVisibility(mode == ChemKeyboardView.LAYOUT_FLOAT
+                ? View.VISIBLE : View.GONE);
+        restyleCardColumnBg();
+        restyleGripLine();
+        if (mode == ChemKeyboardView.LAYOUT_FLOAT) {
+            floatWidthDp = rect.width() / d;
+            floatHRatio = ratioForRect(rect, mode);
+            floatOffsetXDp = (rect.centerX() - w / 2f) / d;
+            floatBottomDp = (h - rect.bottom) / d;
+            floatPosSaved = true;
+            floatAlpha = opacity;
+            floatRotation = rotation;
+            applyUserBox(0f, 1f, floatHRatio, 0f);
+            floatX = Math.round(rect.left);
+            floatY = Math.round(rect.top);
+            floatCardH = 0;   // 高度变了，重量卡片再落位
+            placeFloatCard(false);
+            floatCard.setAlpha(floatAlpha);
+            floatCard.setRotation(floatRotation);
+        } else {
+            kbLeft = Math.max(0f, Math.min(1f, rect.left / w));
+            kbWidth = Math.max(0.3f, Math.min(1f - kbLeft, rect.width() / w));
+            kbHeight = ratioForRect(rect, mode);
+            kbGapDp = Math.max(0f, (h - rect.bottom) / d);
+            applyUserBox(kbLeft, kbWidth, kbHeight, kbGapDp * d);
+            // 卡片纵向跟随 rect.top：整框上下移动 = 改变底部留白，键盘高度不变（rect 不含 gap）
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) floatCard.getLayoutParams();
+            if (lp != null) {
+                lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                lp.leftMargin = 0;
+                lp.topMargin = Math.round(rect.top);
+                floatCard.setLayoutParams(lp);
+            }
+            floatCard.setAlpha(1f);
+            floatCard.setRotation(0f);
+        }
+        inputHost.requestLayout();
+    }
+
+    private void saveAdjust(android.graphics.RectF rect, int mode, float opacity, float rotation) {
+        kbLayout = mode;
+        hideAdjustOverlay();
+        if (prefs != null) {
+            String fs = isLandscape() ? "_land" : "";
+            prefs.edit()
+                    .putInt("kb_layout", kbLayout)
+                    .putBoolean("kb_layout_manual", true)
+                    .putFloat("kb_left", kbLeft).putFloat("kb_width", kbWidth)
+                    .putFloat("kb_height", kbHeight).putFloat("kb_gap", kbGapDp)
+                    .putFloat("kb_f_w_dp" + fs, floatWidthDp)
+                    .putFloat("kb_f_h" + fs, floatHRatio)
+                    .putFloat("kb_f_x_dp" + fs, floatOffsetXDp)
+                    .putFloat("kb_f_b_dp" + fs, floatBottomDp)
+                    .putBoolean("kb_f_pos" + fs, floatPosSaved)
+                    .putFloat("kb_f_alpha", floatAlpha)
+                    .putFloat("kb_f_rot" + fs, floatRotation)
+                    .apply();
+        }
+        floatPositioned = true;
+        floatCardH = 0;
+        applyLayoutMode();
+    }
+
+    private void cancelAdjust() {
+        kbLayout = snapLayout;
+        kbLeft = snapKbLeft;
+        kbWidth = snapKbWidth;
+        kbHeight = snapKbHeight;
+        kbGapDp = snapKbGap;
+        floatWidthDp = snapFloatW;
+        floatHRatio = snapFloatH;
+        floatOffsetXDp = snapFloatX;
+        floatBottomDp = snapFloatB;
+        floatAlpha = snapFloatAlpha;
+        floatRotation = snapFloatRot;
+        floatPosSaved = snapFloatPosSaved;
+        floatX = snapFloatX2;
+        floatY = snapFloatY2;
+        hideAdjustOverlay();
+        floatPositioned = true;
+        floatCardH = 0;
+        applyLayoutMode();
+    }
+
+    /** 浮层回调：几何换算全部留在服务侧，浮层只维护矩形与面板状态。 */
+    private ResizeOverlay.Host resizeHost() {
+        return new ResizeOverlay.Host() {
+            @Override
+            public android.graphics.RectF defaultRect(int mode) {
+                ensureCompactForMode(mode);
+                float d = density();
+                float w = adjustHostW(), h = adjustHostH();
+                float base = keyboard != null ? keyboard.standardHeightPx() : 240 * d;
+                if (mode == ChemKeyboardView.LAYOUT_FLOAT) {
+                    float cw = defaultFloatCardWidth();
+                    float ch = nonKeyboardHeightPx(mode) + base;
+                    float left = (w - cw) / 2f, bottom = h - defaultFloatBottomDp() * d;
+                    return new android.graphics.RectF(left, bottom - ch, left + cw, bottom);
+                }
+                float ch = nonKeyboardHeightPx(mode) + base;
+                // 默认矩形必须带上出厂底部间隙，否则重置后反过来把 kb_gap 反算成 0（贴底）
+                float bottom = h - DEF_KB_GAP_DP * d;
+                return new android.graphics.RectF(0, bottom - ch, w, bottom);
+            }
+
+            @Override
+            public android.graphics.RectF rectForMode(int mode, android.graphics.RectF current) {
+                ensureCompactForMode(mode);   // 用目标模式的紧凑比例取标准高，避免切换瞬间高度错位
+                float d = density();
+                float w = adjustHostW(), h = adjustHostH();
+                float base = keyboard != null ? keyboard.standardHeightPx() : 240 * d;
+                if (mode == ChemKeyboardView.LAYOUT_FLOAT) {
+                    if (activeLayout() != ChemKeyboardView.LAYOUT_FLOAT) {
+                        rectBeforeFloat.set(current);
+                        hasRectBeforeFloat = true;
+                    }
+                    float cw = floatWidthDp > 0 ? floatWidthDp * d : defaultFloatCardWidth();
+                    float ch = nonKeyboardHeightPx(mode) + base * floatHRatio;
+                    float left = floatPosSaved ? w / 2f + floatOffsetXDp * d - cw / 2f : (w - cw) / 2f;
+                    float bottom = floatPosSaved ? h - floatBottomDp * d : h - defaultFloatBottomDp() * d;
+                    left = Math.max(0, Math.min(left, w - cw));
+                    bottom = Math.max(ch, Math.min(bottom, h));
+                    return new android.graphics.RectF(left, bottom - ch, left + cw, bottom);
+                }
+                if (activeLayout() == ChemKeyboardView.LAYOUT_FLOAT) {
+                    // 悬浮 → 固定：回到切悬浮前的左右边界，高度按保存的平铺比例与底部留白重算（rect 不含 gap）
+                    float left = hasRectBeforeFloat ? rectBeforeFloat.left : kbLeft * w;
+                    float right = hasRectBeforeFloat ? rectBeforeFloat.right : left + kbWidth * w;
+                    float bottom = h - kbGapDp * d;
+                    float ch = nonKeyboardHeightPx(mode) + base * kbHeight;
+                    return new android.graphics.RectF(left, bottom - ch, right, bottom);
+                }
+                if (mode == ChemKeyboardView.LAYOUT_SPLIT) {
+                    rectBeforeSplit.set(current);
+                    hasRectBeforeSplit = true;
+                    return new android.graphics.RectF(0, current.top, w, current.bottom);
+                }
+                // 分体 → 平铺：还原分体前的左右边界，保留当前高度（CyIME 同规则）
+                if (hasRectBeforeSplit) {
+                    return new android.graphics.RectF(rectBeforeSplit.left, current.top,
+                            rectBeforeSplit.right, current.bottom);
+                }
+                return new android.graphics.RectF(current);
+            }
+
+            @Override
+            public android.graphics.RectF currentRect(int mode) {
+                // 宿主已全屏后重取：平铺/分体用贴底目标坐标（rect.bottom = 宿主底 - gap），
+                // 悬浮用 floatCard 实测屏幕坐标；不能用 begin 同步阶段那份（宿主尚未全屏）
+                return currentAdjustRect();
+            }
+
+            @Override
+            public float minWidth(int mode) {
+                float w = adjustHostW();
+                if (mode == ChemKeyboardView.LAYOUT_FLOAT) {
+                    // CyIME floatingResizeMinWidthDp：可用宽 65%，夹在 260~400dp
+                    float availDp = w / density();
+                    return Math.min(availDp, Math.max(260f, Math.min(400f, availDp * 0.65f))) * density();
+                }
+                return 0.55f * w;
+            }
+
+            @Override
+            public float minHeight(int mode) {
+                float base = keyboard != null ? keyboard.standardHeightPx() : 240 * density();
+                return nonKeyboardHeightPx(mode) + base * (mode == ChemKeyboardView.LAYOUT_FLOAT ? 0.6f : 0.65f);
+            }
+
+            @Override
+            public float maxHeight(int mode) {
+                float base = keyboard != null ? keyboard.standardHeightPx() : 240 * density();
+                if (mode == ChemKeyboardView.LAYOUT_FLOAT) return adjustHostH() * 0.7f;
+                // rect 不含底部留白，上限即候选栏 + 键盘最高
+                return nonKeyboardHeightPx(mode) + base * 1.35f;
+            }
+
+            @Override
+            public void preview(android.graphics.RectF rect, int mode, float opacity, float rotation) {
+                previewAdjust(rect, mode, opacity, rotation);
+            }
+
+            @Override
+            public void save(android.graphics.RectF rect, int mode, float opacity, float rotation) {
+                saveAdjust(rect, mode, opacity, rotation);
+            }
+
+            @Override
+            public void cancel() {
+                cancelAdjust();
+            }
+        };
     }
 
     /**
@@ -2845,17 +4087,6 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         }
     }
 
-    /** 调节浮层的键盘框：取键盘视图在卡片内的位置 + 宽度缩放后的内容左右缘。 */
-    private void fillAdjustFrame(android.graphics.RectF out) {
-        if (keyboard == null || cardColumn == null) {
-            out.set(0, 0, 0, 0);
-            return;
-        }
-        float left = cardColumn.getLeft() + keyboard.getLeft() + keyboard.getContentLeft();
-        float top = cardColumn.getTop() + keyboard.getTop();
-        out.set(left, top, left + keyboard.getContentW(), top + keyboard.getHeight());
-    }
-
     /** 把 Rime 退回本次输入的第一页（候选栏滑动加载后进候选字界面时用）。 */
     private void resetRimeToFirstPage() {
         if (!rimeReady) return;
@@ -2872,8 +4103,9 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     }
 
     /**
-     * 收集候选字界面的数据：从当前页起往后翻最多 5 页（5×5 网格够用），
-     * 每项记下「页偏移 + 页内下标」，上屏时按偏移翻回对应页再选。
+     * 收集候选字界面的数据：从当前页起往后翻最多 12 页（上下滑动列表需要比原 5×5 网格更多的
+     * 候选，同时避免一次翻太多页拖慢面板打开），每项记下「页偏移 + 页内下标」，
+     * 上屏时按偏移翻回对应页再选。
      */
     private void collectPanelItems() {
         candPanelItems.clear();
@@ -2887,7 +4119,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             if (e != null) {
                 int moved = 0;
                 appendRimePage(0);
-                while (moved < 4 && rimeHasNextPage) {
+                while (moved < 11 && rimeHasNextPage) {
                     if (!rimePageDown(e)) break;
                     moved++;
                     readRimeComposition();
@@ -2939,7 +4171,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             }
         }
         InputConnection ic = getCurrentInputConnection();
-        if (ic != null && text.length() > 0) ic.commitText(text, 1);
+        if (ic != null && text.length() > 0) ic.commitText(FontStyles.apply(fontStyle, text), 1);
         composing.setLength(0);
         if (rimeReady) {
             try {
@@ -3054,6 +4286,14 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
 
     /** 只重建候选芯片行（不重置累计表，也不重新跑拼音匹配）。 */
     private void renderRimeCandidates() {
+        // 2026-12-15 智能联想（A 方案）：普通模式、组合区为空且有联想候选时优先展示联想。
+        // 上屏后 Rime 的候选回调仍会走到这里，若不拦截会把刚回填的联想候选整行覆盖成
+        // 占位提示（makeFallback），表现为「联想已算出但界面看不到」。
+        if (kbMode == ChemKeyboardView.MODE_NORMAL && composing.length() == 0
+                && !smartSuggestions.isEmpty()) {
+            renderSmartChips();
+            return;
+        }
         candList.removeAllViews();
         candExpanded.removeAllViews();
         if (candBarTexts.isEmpty()) {
@@ -3091,7 +4331,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         int accent = accentColor();
         TextView tv = new TextView(this);
         // 2026-11-02 候选词只显示词本身：不再拼「词 + 拼音注释」的小字（Rime 的 comment 一律不渲染）
-        tv.setText(word);
+        // 2026-12-17 字体胶囊：候选栏也按当前样式渲染（只动 ASCII 字母，中文原样）
+        tv.setText(FontStyles.apply(fontStyle, word));
         tv.setTextSize(16);
         tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         tv.setSingleLine();
@@ -3104,7 +4345,8 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         tv.setPadding((int) (8 * d), (int) (4 * d), (int) (8 * d), (int) (4 * d));
         SmoothDrawable g = new SmoothDrawable();
         if (primary) {
-            g.setColor(darkMode ? 0xFF4A4A4A : 0xFFD9D9D9);
+            // 2026-12-15 客户反馈：首选候选背景框未适配莫奈——改走配色方案浮起卡档
+            g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
             tv.setTextColor(accent);
         } else {
             g.setColor(Color.TRANSPARENT);
@@ -3121,6 +4363,274 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             else commitNormal(word);
         });
         return tv;
+    }
+
+    /**
+     * 渲染智能联想候选（2026-12-15）。候选「展开态」下横向条 candScroll 被 GONE、候选改由
+     * candExpanded 承载，而联想芯片只加在 candList（candScroll 内），会出现「已渲染且
+     * candList 可见、界面上却完全看不到」。这里先收起展开态并强制整条链可见。
+     */
+    private void renderSmartChips() {
+        if (expanded) {
+            expanded = false;
+            candScroll.setVisibility(View.VISIBLE);
+            candExpanded.setVisibility(View.GONE);
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) candContainer.getLayoutParams();
+            lp.height = (int) (35 * getResources().getDisplayMetrics().density);
+            candContainer.setLayoutParams(lp);
+        }
+        if (candBar != null) candBar.setVisibility(View.VISIBLE);
+        candContainer.setVisibility(View.VISIBLE);
+        candScroll.setVisibility(View.VISIBLE);
+        candExpanded.setVisibility(View.GONE);
+        candList.removeAllViews();
+        candExpanded.removeAllViews();
+        for (int i = 0; i < smartSuggestions.size(); i++) {
+            candList.addView(makeSmartCand(smartSuggestions.get(i), i == 0));
+        }
+    }
+
+    /**
+     * 2026-12-15 联想候选上屏（修英文「正在打词」时已敲前缀不被替换）。
+     * 现象：输入框已有 "hello Wo"，点前缀补全候选 "world" 得到 "hello Woworld"。
+     * 根因：英文字母是直出上屏（ic.commitText）、不在组合区，原来无条件 commitNormal(word)
+     *      只是把整词追加在已敲前缀后面，clearAppComposing 管不到这截已确认文本；
+     *      association/EnglishPick 本就是为「替换已敲前缀」写的，却从未被主代码接线。
+     * 改法：先取光标前文，用 EnglishPick.dropLength 判定该候选是否属于「补全用户已敲英文前缀」：
+     *      是则 deleteSurroundingText 撤掉那截前缀再上屏候选整词（"hello Wo" → "hello world"）；
+     *      否则 drop 为 0，仍走 commitNormal 整词追加——中文联想（"广泛"+"应用"）、英文整词后
+     *      带空格 / 标点的 bigram 联想（"good "+"morning"）、前文为空三类都落在这条原路径上。
+     *      化学模式候选走 makeNormalCand，且 triggerSmartAssociation 有 kbMode 门控，语义不变。
+     *      EnglishPick.insertion 返回值尾部的空格是上游滑行输入的遗留语义，候选点击不上屏它
+     *      （与中文候选点击一致，不引入用户没要求的自动空格），只用它的 null / 非 null 做判定。
+     */
+    private void commitSmartCand(String word) {
+        InputConnection ic = getCurrentInputConnection();
+        int drop = englishPrefixDrop(ic, word);
+        if (drop > 0) {
+            try {
+                ic.deleteSurroundingText(drop, 0);
+            } catch (Throwable ignored) {
+            }
+        }
+        commitNormal(word);
+    }
+
+    /**
+     * 2026-12-15 点联想候选时需要先撤掉的「已敲英文前缀」长度；0 表示直接整词追加。
+     * 组合区非空（用户又开始拼音组词）、前文取不到、或删前核对光标前不是这截前缀时一律返回 0：
+     * 宁可不撤（退回既有行为）也不误删用户已确认的文本。
+     */
+    private int englishPrefixDrop(InputConnection ic, String word) {
+        if (ic == null || composing.length() > 0) return 0;
+        CharSequence before;
+        try {
+            before = ic.getTextBeforeCursor(64, 0);
+        } catch (Throwable t) {
+            return 0;
+        }
+        if (before == null || before.length() == 0) return 0;
+        // 2026-12-17 字体胶囊：光标前可能是样式字母，先归一化再交给 EnglishPick 判定；
+        // 但删除要按原文真实长度做（样式字母占代理对 2 char），故换算回 UTF-16 长度。
+        String raw = before.toString();
+        String text = FontStyles.toAscii(raw);
+        int drop = com.jhf.jiehuafa.association.EnglishPick.dropLength(text, word);
+        if (drop <= 0) return 0;
+        int rawDrop = FontStyles.rawTailLength(raw, drop);
+        // 删前核对光标前确实就是这截已敲前缀（忽略大小写，与 EnglishPick 的匹配规则一致）：
+        // 同 clearAppComposing，有些应用会在选词瞬间改动光标前文本，核对不过就不删。
+        String typed = com.jhf.jiehuafa.association.EnglishPick.prefix(text);
+        try {
+            CharSequence tail = ic.getTextBeforeCursor(rawDrop, 0);
+            if (tail == null || tail.length() != rawDrop
+                    || !typed.equalsIgnoreCase(FontStyles.toAscii(tail.toString()))) return 0;
+        } catch (Throwable t) {
+            return 0;
+        }
+        return rawDrop;
+    }
+
+    /** 智能联想候选芯片：视觉同普通候选，点击固定上屏该词（不依赖 Rime 下标，避免错选）。 */
+    private View makeSmartCand(String word, boolean primary) {
+        float d = getResources().getDisplayMetrics().density;
+        int accent = accentColor();
+        TextView tv = new TextView(this);
+        tv.setText(FontStyles.apply(fontStyle, word));   // 2026-12-17 候选栏字形跟随字体胶囊
+        tv.setSingleLine();
+        tv.setIncludeFontPadding(false);
+        tv.setGravity(Gravity.CENTER);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        tv.setPadding((int) (8 * d), (int) (4 * d), (int) (8 * d), (int) (4 * d));
+        SmoothDrawable g = new SmoothDrawable();
+        if (primary) {
+            g.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode));
+            tv.setTextColor(accent);
+        } else {
+            g.setColor(Color.TRANSPARENT);
+            tv.setTextColor(darkMode ? 0xFFE9EDF0 : 0xFF000000);
+        }
+        g.setCornerRadius(6 * d);
+        tv.setBackground(g);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins((int) (3 * d), 0, (int) (3 * d), 0);
+        tv.setLayoutParams(lp);
+        tv.setOnClickListener(v -> {
+            commitSmartCand(word);
+            // 2026-12-16 习惯学习：把「本次联想上下文 → 用户选的词」记入习惯表，
+            // AssociationInjector 后续按它加权重排候选，点过的词更容易排到前面。
+            if (smartAssocText != null && smartAssocText.length() > 0) {
+                com.jhf.jiehuafa.association.AssociationHabitStore.record(
+                        com.jhf.jiehuafa.association.AssociationHabitStore.contextKey(smartAssocText), word);
+            }
+            // 2026-12-15 英文单词后补全空格：开关开启 + 英文模式 + 普通键盘 + 候选是英文词时，
+            // 自动补一个空格并触发下一轮 bigram 联想（无需用户手动按空格）。
+            // 化学模式 / 中文模式 / 开关关闭时行为与原来完全一致。
+            if (englishSpace && !pinyinMode && kbMode == ChemKeyboardView.MODE_NORMAL
+                    && isEnglishWord(word)) {
+                InputConnection ic = getCurrentInputConnection();
+                if (ic != null) {
+                    // 防双空格：前文末尾已是空格时不再补
+                    CharSequence tail;
+                    try {
+                        tail = ic.getTextBeforeCursor(1, 0);
+                    } catch (Throwable t) {
+                        tail = null;
+                    }
+                    if (tail == null || tail.length() == 0 || tail.charAt(tail.length() - 1) != ' ') {
+                        try {
+                            ic.commitText(" ", 1);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            }
+            // 联想候选点击上屏后组合区本就为空，updateComposition 边沿检测不会触发，主动补一轮（P4）
+            triggerSmartAssociation(getCurrentInputConnection());
+        });
+        return tv;
+    }
+
+    /** 候选词是否为纯英文词（ASCII 字母与撇号），用于「英文单词后补全空格」门控。 */
+    private static boolean isEnglishWord(String word) {
+        if (word == null || word.isEmpty()) return false;
+        for (int i = 0; i < word.length(); i++) {
+            char c = word.charAt(i);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 智能联想触发（A 方案）：上屏后组合区变空时调用。取光标前 64 字前文，若末尾是中文
+     * 则后台跑 ONNX 预测，主线程回填 smartSuggestions 并刷新候选栏。
+     * 仅普通中文模式；开关关闭 / 模型未就绪 / 推理异常均静默降级。
+     */
+    private void triggerSmartAssociation(InputConnection ic) {
+        if (ic == null) return;
+        if (kbMode != ChemKeyboardView.MODE_NORMAL) return;
+        CharSequence before;
+        try {
+            before = ic.getTextBeforeCursor(64, 0);
+        } catch (Throwable t) {
+            return;
+        }
+        if (before == null || before.length() == 0) {
+            clearSmartSuggestions();
+            return;
+        }
+        String text = FontStyles.toAscii(before.toString());
+        // 2026-12-17 字体胶囊：样式字母上屏后是代理对，末尾判定、bigram 词表与习惯表键都按
+        // ASCII 写，先反向归一化，否则选完字体后英文联想整体失效。
+        // 2026-12-16 习惯学习：快照本次联想的前文，点击候选时据此归因记录
+        smartAssocText = text;
+        // 2026-12-15 英文整词敲完按空格 / 标点后无法联想：原过滤只认「末尾中文」与「末尾 ASCII 字母」，
+        // "hello " 这类以分词符结尾的前文被直接拒掉。放宽出第三条：末尾是分隔符但紧邻其前是完整英文词。
+        // 该条仅在英文输入（!pinyinMode）下生效，中文拼音模式的「汉字 + 空格」不新增触发；
+        // 化学模式已由上面的 kbMode != MODE_NORMAL 门控挡掉，配平态语义不变。
+        boolean tailOk = endsWithChinese(text) || endsWithAsciiLetter(text)
+                || (!pinyinMode && endsWithWholeEnglishWord(text));
+        if (!tailOk) {
+            // 前文已不满足联想条件（删空、删到只剩空格 / 标点等）：旧候选必须撤掉，
+            // 否则会一直挂着删除前的词。这里只在确有旧候选时刷新一次，不引入额外闪烁。
+            clearSmartSuggestions();
+            return;
+        }
+        android.util.Log.i("SmartAssoc", "trigger pinyinMode=" + pinyinMode
+                + " tail='" + text.substring(Math.max(0, text.length() - 6)) + "'");
+        // 2026-12-15 长按删除抽搐：这里原先先 clear + refreshCandidates 再发请求，而候选清空后
+        // 快捷行会立刻露出、回调回来又隐藏，连发退格时两态高频交替。改为不清空、不刷新：
+        // 旧候选原地保留，等回调一次性替换，整个请求周期内候选栏只发生一次变化。
+        com.jhf.jiehuafa.association.AssociationInjector.request(this, text,
+                (java.util.List<String> cands) -> {
+                    // 仅当组合区仍为空时回填（用户可能已开始新输入，此时 refreshCandidates 会清除）
+                    android.util.Log.i("SmartAssoc", "callback composing=" + composing.length()
+                            + " cands=" + cands.size());
+                    if (composing.length() == 0) {
+                        smartSuggestions.clear();
+                        smartSuggestions.addAll(cands);
+                        refreshCandidates();
+                        // 兜底：若刷新后候选行仍为空（被其他刷新路径清掉），直接渲染联想，
+                        // 保证「已算出」的候选一定会出现在候选栏里
+                        if (!cands.isEmpty() && candList.getChildCount() == 0) {
+                            renderSmartChips();
+                        }
+                        candBar.post(() -> android.util.Log.i("SmartAssoc", "layout expanded=" + expanded
+                                + " bar=" + candBar.getWidth() + "x" + candBar.getHeight()
+                                + " cont=" + candContainer.getVisibility() + "/"
+                                + candContainer.getWidth() + "x" + candContainer.getHeight()
+                                + " scroll=" + candScroll.getVisibility() + "/"
+                                + candScroll.getWidth() + "x" + candScroll.getHeight()
+                                + " list=" + candList.getChildCount() + "/"
+                                + candList.getWidth() + "x" + candList.getHeight()));
+                    }
+                    return kotlin.Unit.INSTANCE;
+                });
+    }
+
+    /**
+     * 2026-12-15 清掉当前联想候选（前文已不满足联想条件时用）。没有旧候选就直接返回，
+     * 不触发多余刷新；确有旧候选时清空并取消在途推理，让候选栏一次落到「无联想」的终态。
+     */
+    private void clearSmartSuggestions() {
+        if (smartSuggestions.isEmpty()) return;
+        smartSuggestions.clear();
+        com.jhf.jiehuafa.association.AssociationInjector.cancel();
+        refreshCandidates();
+    }
+
+    private static boolean endsWithChinese(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char c = s.charAt(s.length() - 1);
+        return c >= 0x4E00 && c <= 0x9FFF;
+    }
+
+    private static boolean endsWithAsciiLetter(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char c = s.charAt(s.length() - 1);
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    /**
+     * 末尾是空格 / 标点等分隔符，但紧邻分隔符之前是一个完整的 ASCII 英文词（2026-12-15）。
+     * 用于「敲完整词后按空格」触发英文 bigram 下一词预测；末尾仍是词内字符（词没打完）、
+     * 中文结尾、纯符号结尾一律 false。撇号算词内字符，与语料的去撇号归一化规则一致。
+     */
+    private static boolean endsWithWholeEnglishWord(String s) {
+        if (s == null || s.isEmpty()) return false;
+        int i = s.length();
+        if (isAsciiWordChar(s.charAt(i - 1))) return false;
+        while (i > 0 && !isAsciiWordChar(s.charAt(i - 1))) i--;
+        int end = i;
+        while (i > 0 && isAsciiWordChar(s.charAt(i - 1))) i--;
+        return end > i;
+    }
+
+    private static boolean isAsciiWordChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '\'';
     }
 
     /** 从内核读回当前组合区与候选（翻页、外部改动后同步用）。 */
@@ -3327,6 +4837,21 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     /** 上屏后保留在联想栏的符号（↓ / ↑ / 离子）；重新输入任何字符即清空。 */
     private final List<String> suggestSymbols = new ArrayList<>();
 
+    /** 智能联想候选（ONNX 预测的下一词）；仅普通中文模式、组合区为空时展示，重新输入即清空。 */
+    private final List<String> smartSuggestions = new ArrayList<>();
+    /**
+     * 本次智能联想发起时的前文快照（2026-12-16 习惯学习）：点击联想候选时按
+     * 「contextKey(快照) → 选中词」记入 AssociationHabit，供后续联想加权。
+     * 触发联想时更新，复位 / 收起键盘时清空；null 表示当前没有可归因的联想上下文。
+     */
+    private String smartAssocText = null;
+    /** 上一次 updateComposition 时组合区是否非空：检测「刚上屏 → 组合区变空」以触发联想。 */
+    private boolean prevComposingHasContent = false;
+
+    /** 数字页计算器（2026-12-19）：键盘侧上报的当前式子与结果；result=null 表示不显示芯片。 */
+    private String calcExpr = "";
+    private String calcResult = null;
+
     /**
      * 组合区内容正好是一个基础单位时，返回对应的复合单位列表；否则 null。
      * 单字母只放行 L（升），避免输入元素符号 N、S、J 时被单位候选干扰。
@@ -3343,7 +4868,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         box.setOnClickListener(v -> {
             InputConnection ic = getCurrentInputConnection();
             if (ic != null) {
-                ic.commitText(unit, 1);
+                ic.commitText(FontStyles.apply(fontStyle, unit), 1);   // 2026-12-17 单位字形跟随胶囊
                 composing.setLength(0);
                 updateComposition();
             }
@@ -3386,7 +4911,10 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
     private SmoothDrawable candChipBg(boolean primary) {
         float d = getResources().getDisplayMetrics().density;
         SmoothDrawable g = new SmoothDrawable();
-        g.setColor(primary ? (darkMode ? 0xFF4A4A4A : 0xFFD9D9D9) : Color.TRANSPARENT);
+        // 2026-12-15 首选候选背景随配色方案（原 #D9D9D9/#4A4A4A 硬编码）
+        g.setColor(primary
+                ? com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(this, darkMode)
+                : Color.TRANSPARENT);
         g.setCornerRadius(6 * d);
         return g;
     }
@@ -3402,7 +4930,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         box.setPadding((int) (12 * d), (int) (1 * d), (int) (12 * d), (int) (1 * d));
 
         TextView f = new TextView(this);
-        f.setText(main);
+        f.setText(FontStyles.apply(fontStyle, main));   // 2026-12-17 候选栏字形跟随字体胶囊
         f.setTextSize(16);
         f.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         f.setSingleLine();
@@ -3438,7 +4966,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         box.setPadding((int) (12 * d), (int) (2 * d), (int) (12 * d), (int) (2 * d));
 
         TextView f = new TextView(this);
-        f.setText(c.formula);
+        f.setText(FontStyles.apply(fontStyle, c.formula));   // 2026-12-17 化学候选字形跟随字体胶囊
         f.setTextSize(16);
         f.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         f.setSingleLine();
@@ -3513,7 +5041,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
             updateComposition();
             return;
         }
-        ic.commitText(text, 1);
+        ic.commitText(FontStyles.apply(fontStyle, text), 1);   // 2026-12-17 化学模式上屏字形跟随胶囊
         composing.setLength(0);
         suggestSymbols.clear();
         List<String> s = suggestionsFor(text);
@@ -3632,7 +5160,7 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
         box.setPadding((int) (12 * d), (int) (2 * d), (int) (12 * d), (int) (2 * d));
 
         TextView f = new TextView(this);
-        f.setText(formula);
+        f.setText(FontStyles.apply(fontStyle, formula));   // 2026-12-17 化学候选字形跟随字体胶囊
         f.setTextSize(16);
         f.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         f.setSingleLine();
@@ -3657,6 +5185,33 @@ public class JhfImeService extends InputMethodService implements ChemKeyboardVie
 
         box.setOnClickListener(v -> commitAndSuggest(formula));
         return box;
+    }
+
+    /** 数字页计算器芯片（2026-12-19）：单行「式子 = 结果」，点击上屏结果并清空式子。 */
+    private View makeCalcChip() {
+        float d = getResources().getDisplayMetrics().density;
+        TextView f = new TextView(this);
+        f.setText(calcExpr + " = " + calcResult);
+        f.setTextSize(16);
+        f.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        f.setSingleLine();
+        f.setIncludeFontPadding(false);
+        f.setTextColor(accentColor());
+        f.setGravity(Gravity.CENTER);
+        // 只此一行，上下留 5dp 让芯片高度与旁边的候选词协调（去掉说明行后不再靠双行撑高）
+        f.setPadding((int) (12 * d), (int) (5 * d), (int) (12 * d), (int) (5 * d));
+        f.setBackground(candChipBg(true));
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        float m = 3f;
+        lp.setMargins((int) (m * d), 0, (int) (m * d), 0);
+        f.setLayoutParams(lp);
+
+        f.setOnClickListener(v -> {
+            if (keyboard != null) keyboard.commitCalcResult();
+        });
+        return f;
     }
 
     private void toast(String s) {

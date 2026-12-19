@@ -21,8 +21,10 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.app.WallpaperManager;
 import android.app.WallpaperColors;
@@ -31,6 +33,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.SparseArray;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -63,7 +66,151 @@ import java.util.List;
  * 手势：
  *   点按 = 主字符；上滑 = 化学符号（带预览气泡）；长按 = 形态三选（数字/符号 · 大写 · 小写）。
  *
+ *   2026-12-15 新增 systemWallpaperSeed：官方莫奈种子来源，只用系统
+ *              WallpaperManager#getWallpaperColors（Android 8.1+，主/次/三级色挑
+ *              最鲜艳）不做自研量化；带静态缓存，壁纸变更经 invalidateAutoColors
+ *              一并置脏。实测 HyperOS 上 system_accent1_500 并非壁纸色，不能当
+ *              官方莫奈种子用，故改走系统壁纸取色 API。
  * 修改日志（之后每次改动都在这里追加一条：日期 + 改动内容）：
+ *   2026-12-19 数字页计算器（客户要求）：数字 / 运算符照常上屏，候选栏实时显示「式子 = 结果」
+ *              芯片，每次按数字页键帽自动重算（无需等号）；「=」键照常上屏等号并把式子**锁定**
+ *              ——数字页可能只是单纯打式子，故不自动写入结果，芯片定格保留；此后敲键帽另起新
+ *              式子、退格则解锁回到可编辑；点芯片才上屏结果（未锁定补「=」：1+3 → 1+3=4，
+ *              已锁定只补结果：1+3= → 1+3=4）；% 为后缀百分号（50%→0.5、200×10%→20）；
+ *              退格弹式子末位（单击 / 长按连删 / 副指四路同接），空格 / 回车 / 切页 / 收起键盘清空式子；
+ *              运算先 ×÷ 后 +−，除零、不完整式子与单操作数（如「5」）返回 null 隐藏芯片；
+ *              结果去尾零最多 8 位小数；键盘总高、键帽布局与上屏行为完全不变。
+ *   2026-12-19 数字页顶部坐标与字母页对齐（拉大行距使两页等高，实测根因由 JHF_GEOM 日志确认）：
+ *              padTopPx 的 PAGE_NUMBER 6fsV → 2fsV，rowGap 的 PAGE_NUMBER 固定 8fsV →
+ *              35/(rowCount−1)fsV（行距总和 = 字母页 11+12+12 = 35fsV）；两页内容高同为 229fsV，
+ *              顶部补白同时归零，数字页首行顶边 13fsV → 2fsV 与字母页逐像素对齐，末行底边与
+ *              下边距 8fsV 同步对齐，键盘总高与字母页排版不变。改动前实测 rowTop：数字页 42.82px、
+ *              字母页 6.59px（差 11fsV），且化学模式与普通模式数值完全相同。
+ *   2026-12-19 临时排查日志（定位数字页顶部坐标与普通键盘不一致，结论确认后整段删除）：
+ *              onMeasure 与数字页绘制处各调 dbgGeom()，按数值指纹去重打印 JHF_GEOM 一行，
+ *              列出 mode / scheme / tablet / layout / chemAutoMode / autoBarProgress / fsV / fsTab /
+ *              keyScale / contentW、四页内容高、uniformH、viewH、layoutH、padTop、topExtra
+ *              与数字页首行 rowTop（顶部 y = padTop + topExtra，topExtra = uniformH − 本页内容高）。
+ *   2026-12-19 化学键盘字母三排对齐普通输入法排版（客户要求：化学键盘与普通键盘字母键帽排版统一）：
+ *              根因是两套字母页各自按设计稿独立实现——化学页字母键默认权重 1、无缩进占位键、
+ *              ⇧/⌫ 与字母同权，走常规分支每行按权重均分铺满（左右齐平、9 键行更宽）；
+ *              普通页按 177-751 设计稿（字母权重 33、A 行左右缩进 13/14、Z 行 1/1、
+ *              ⇧ 45 / ⌫ 46），走 keyRectRaw 普通字母页分支固定键宽、行内剩余换算间隙。
+ *              改法：新增 applyNormalLetterMetrics()，手动 letterRows 与自动 autoPinyinRows
+ *              三排统一套用普通字母度量（autoEnglishRows 复用 letterRows 三排自动跟随）；
+ *              keyRectRaw 的普通字母页分支对化学字母页放行（分离拼接行 / 功能行无占位键仍走原分支）；
+ *              功能行（含上一轮新增的 123 键）权重与铺满逻辑不变。
+ *   2026-12-19 化学键盘字母页功能行（拼｜素 · 自动模式开关 · 空格 · 发送）在空格与发送之间
+ *              插入「123」数字键（客户要求，样式同普通键盘 123 键：STYLE_SPECIAL、17sp、权重 47，
+ *              五键总权 412 等比铺满，原四键权重不动）；①setPage 只拦平板合并页 PAGE_TAB_NUM，
+ *              化学模式放开进 PAGE_NUMBER，数字页在化学模式复用 numberRows 布局（isPxRow 已含
+ *              PAGE_NUMBER）；②buildSplitRows 功能行按真实键序拆（左 = 前两键 + 空格、
+ *              右 = 空格 + 123 + 发送），顺带消掉原先取「，」留下的 null 键；③平板分离化学行由
+ *              buildTabletSplit 通用拆分自动带出 123；④JhfImeService.onChar 化学分支新增数字页
+ *              直出（键帽字符直接 commitText，不再按质量数开头进组合区，切入数字页时残留组合区
+ *              先原样上屏）。
+ *   2026-12-19 数字页运算符白卡底边与数字键帽末行底边对齐（客户反馈未对齐）：卡高由
+ *              固定 219 改 tabContentH()（随内容行），六运算符按卡高均分槽位，
+ *              命中同步改槽位判定；绘制 / 命中 / 阴影同一矩形来源。
+ *   2026-12-19 键盘高度回退（客户明确禁止高度变化）：4×6 网格曾把符号页内容高顶过字母页、
+ *              经统一高度取最大值机制抬高全键盘；现符号页退出定高（uniformKeyboardH
+ *              不计 PAGE_SYMBOL），行距改由统一高度反推均分 4 行、键高=行距-8，
+ *              边距 / 行隙 / 底栏高度全部不变，总高严格回到字母页决定的原值。
+ *   2026-12-19 符号页真机反馈修正：①纵滚双重扣除 bug（取键基准已含 floor(scroll/step)，
+ *              rowTop 又减全额 scroll，内容随滚动飞出可见窗、滚到底整窗空白）改只减余数；
+ *              ②松手不再吸附整行，惯性滑行自由停；③删除空格 / 换行功能行；
+ *              ④可见网格 2×6 改 4×6（多画一行溢出行保证滚动连续），底栏上移贴可见窗下缘。
+ *   2026-12-19 手机符号页按 CyIME 符号键盘重写（结构 + 化学分类），界面走项目统一规范：
+ *              全屏 6 列 × 2 行网格纵向连续滚动 + 横滑切页（橡皮筋边界），功能行空格｜换行；
+ *              底栏 [123][分类横滚卡][En][⌫]，任务栏式横滚 + 松手惯性 + 两端渐隐 +
+ *              选中项自动滚入可视区；分类表由 SymbolCategories 供数（常用 / 最近 LRU /
+ *              化学四分类 / CyIME 通用分类），符号上屏记入 LRU 并即时重建；En 半角开关
+ *              换算显示与上屏；选中块 / 纵滚 / 切页 / 底栏横滚四路动画改自绘帧驱动
+ *              （ValueAnimator 在 IME 窗口内不出帧，沿用 2026-12-15 自动开关的教训）；
+ *              网格行裁剪在可见窗内 + 空态提示；底栏 ⌫ 支持长按连删；半角换算整表缓存
+ *              消除每帧每键分配；修复旧竖卡压网格、分类序号错位、上屏重建泄漏 enterKeys。
+ *   2026-12-19 线条图标第二批（客户提供 16×16 viewBox / stroke 0.833 round SVG）：
+ *              ①大写键两态：ic_key_shift_up 换成客户完整定稿路径；新增 shiftLockedIcon =
+ *              ic_key_shift_locked（缩小箭头 + 底部横线），ACT_SHIFT 绘制时按 shiftOn 选图标，
+ *              触发态继续用 tc = accent 高亮。②ic_tool_kb（键盘模式）、ic_tool_float（悬浮键盘）、
+ *              ic_tool_clip（剪切板）三份资源整份换为客户 SVG（rect/circle/line 已转 path），
+ *              工具栏卡片 drawBitmapIcon 与候选栏快捷按钮 ImageView 照旧 tint 着色，调用处未改。
+ *              ③ic_tool_adjust（键盘调节）同日客户补发 SVG：圆角方框 + 短横线 + 中横线 + 下折线，
+ *              整份替换原 2026-11-09 版（24 viewBox 双方框双向箭头）。
+ *              ④工具栏深浅色图标：ic_tool_mode（月亮）与 ic_tool_sun（太阳）整份换为客户同日
+ *              16×16 / stroke 0.833 round SVG，替换原 24 viewBox Lucide moon / sun；工具栏卡片
+ *              tbIconMode/tbIconSun 与快捷按钮 shortcutTheme 的 tint 着色照旧，调用处未改。
+ *              ⑤切换输入法图标 ic_tool_ime 整份换为客户同日 16×16 / stroke 0.833 round SVG
+ *              （圆角方框 + 两条带箭头的竖线；原图 rotate(90 8 8) 已按 (x,y)→(16-y,x)
+ *              烘焙进路径坐标），替换原 2026-11-09 双向箭头；快捷按钮 shortcutIme 着色照旧。
+ *              ⑥工具页「应用设置」图标 ic_tool_settings 整份换为客户同日 16×16 / stroke 0.833
+ *              round 线条 SVG（齿轮轮廓 + 中心圆 r2，circle 已转 path），替换原 Miuix Settings
+ *              实心符号；工具栏卡片 tbIconSettings 的 drawBitmapIcon tint 着色照旧。
+ *   2026-12-19 大写键 / 删除键改线条图标（客户要求，九键、全拼、化学三类键盘共用本类绘制）：
+ *              ①大写键 ACT_SHIFT 不再画文本「⇧」，新增 shiftIcon = ic_key_shift_up（morphicons
+ *              向上箭头 16×16 viewBox，stroke 0.833 round），按 tc 着色——大写开启时仍走
+ *              stateOn → tc = accent 高亮不变；常规 22dp 见方、平板 26×fsTab。②删除键
+ *              backspaceIcon 改用 ic_backspace_lucide（morphicons 的 Lucide delete，24×24 线条
+ *              退格框 + ×，stroke 2 round）——Miuix 符号库没有退格形图标，与客户确认改用 Lucide；
+ *              因新图自带 24 viewBox 留白（墨迹约 22.3/24 × 16/24），bounds 由原 16×14 / 20×13 /
+ *              平板 26×16 调为 17×17（九键）、21.5×21.5（其余）、平板与符号/数字页 28×fsTab，
+ *              墨迹尺寸与旧图基本一致。原 ic_backspace.xml 不再被引用。
+ *   2026-12-17 工具栏页按 216-726 重排版：六张卡片由「三列 90×102 + 1px 底描边」改为
+ *              「四列两行正方形、圆角 14、无底影」——整块左缘对齐候选栏「返回」胶囊
+ *              （candBar 左 padding 8dp）、右缘对齐「收起键盘」圆钮（右 padding 7dp）、
+ *              列/行距 10dp，大屏按 89dp 封顶整块居中；顺序改为
+ *              应用设置 / 深色模式 / 键盘调节 / 剪切板 ‖ 键盘模式 / 悬浮键盘（第二行左对齐），
+ *              图标沿用现有 24×24 矢量按 22×22 绘制、12sp 灰字；点击分发与模式浮层锚点同步
+ *              换序（键盘模式卡 idx 3 → 4）；返回 / 收起沿用候选栏顶栏芯片，不在键盘内
+ *              重复绘制顶栏；上边距 8 → 12，内容总高仍 ≤ 字母页，键盘统一高度不变。
+ *   2026-12-15 直接上滑输出键帽次字符（客户要求）：原逻辑只取 chem / swipe，普通字母键
+ *              （如 Q 右上角的 1、A 右上角的 -）两者皆空，上滑没有输出；现补 alt 回退——
+ *              化学字母键仍优先右下角 chem，普通单字母键取右上角 alt，九键等多字符键
+ *              不受影响。
+ *   2026-12-15 长按气泡坐标体系修正（客户反馈首行对齐、下面两行整体上偏）：键盘侧
+ *              popupBox / 锚点统一改为「键盘局部坐标」，不再叠加恒为 0 的 getTop()；
+ *              由 JhfImeService.onLongPressPopup 用窗口坐标平移到 floatCard 坐标
+ *              （键盘与浮层之间还隔着抓手条 + 候选栏 + 分割线）。
+ *   2026-12-15 长按气泡跟手与对齐修复（客户反馈）：①气泡底部贴紧触发键帽顶部
+ *              （去掉原先 4dp 间隙）；②命中纵向范围放宽到「气泡顶 ~ 触发键下方两行」，
+ *              手指在键帽上左右滑动即可切换候选，不再要求先滑进气泡矩形（原逻辑一直
+ *              命中 -1，表现为不跟手）；③命中坐标补 getLeft()，浮窗/居中布局下水平
+ *              不再错位。
+ *   2026-12-15 自动模式开关补过渡动画（客户反馈漏动画）：新增 autoTogglePos（0=关/1=开），
+ *              轨道色 / 圆点位置 / 圆点色按项目统一 280ms iOS 缓出曲线（0.16/0.84/0.22/1）
+ *              插值。首版用 ValueAnimator，客户实测不出动画，改为**自绘帧驱动**
+ *              （advanceAutoToggleAnim 读 SystemClock 推进 + postInvalidateOnAnimation 续帧），
+ *              不依赖 Animator 时长缩放与 IME 窗口事务；连续快速点按从当前进度重新起跑。
+ *              drawAutoToggle 不再按布尔值硬切颜色与位置。
+ *   2026-12-15 所有键盘任何模式回车键弃用线条图标：绘制层不再画 ic_enter / ic_enter_send，
+ *              ACT_ENTER 与 ACT_SEND_EQ 一律以 enterLabel（发送 / 搜索 / 换行 / 确认 /
+ *              前往 / 完成…，由 JhfImeService 按 imeOptions 下发，未声明为「换行」）文字
+ *              居中绘制，字号沿用键的自定义 textSize（自动模式「发送」17sp）否则 18sp；
+ *              同步删除 enterIcon / enterSendIcon 两个 Drawable 与平板 glyph==2 死分支。
+ *   2026-12-15 自动模式回车键（「发送」）去掉键帽下缘阴影：STYLE_ACCENT 键一律不画
+ *              shadowAccent，与其他键帽统一为无阴影。
+ *   2026-12-15 「发生反应」键去掉键帽下描边（原 reactShadow 强调色 1px 下缘），与其他
+ *              键帽统一为无阴影；reactShadow 画笔与 reactEdgeC 一并删除，配色中枢
+ *              reactKeyColors 改为只返回「键帽 / 字色」两色。
+ *   2026-12-15 「发生反应」键配色重配：键帽 / 字色 / 下描边不再由 accent 二次派生
+ *              （accenContainer tone90/tone25 + accent 当字色，浅色模式下莫奈强调色偏亮、
+ *              字底对比不足），改由 ColorSchemePrefs.reactKeyColors 按同源 MD3 scheme 给出
+ *              primaryContainer + primary；无色方案仍是定稿 #D5E3FF/#183B7A 底 + #2E73F3 字。
+ *   2026-12-15 自动模式开关遵循配色色板：drawAutoToggle 的胶囊轨道不再用中性
+ *              keyboardKeySpecial，改为「开启 = accent，关闭 = 同一 accent 降透明度
+ *              （深 30% / 浅 20%）」，圆点开启纯白、关闭走中性灰；任何方案（含莫奈
+ *              取色）下开关都带方案色相。同时清理旧版 #2E73F3 / #DDDDDD 硬编码注释。
+ *   2026-12-14 配色方案接线：setThemeColors 的键面强调色改读
+ *              ColorSchemePrefs.keyboardAccent（统一开关默认跟随应用配色，无色=#2E73F3，
+ *              莫奈/固定色相走 MD3 生成）；回车键下描边 shadowAccent 无色方案保持定稿值、
+ *              其他方案按 MD3 主色板同色相压暗派生；自动模式开关 / 反应栏确认钮 /
+ *              反应描边 / ACT_REACT 键帽等散落 #2E73F3 硬编码全部改随 accent 字段。
+ *   2026-12-14 键盘配色随方案（GBoard 式 MD3）：键面结构色整套随方案色相——底板 /
+ *              字符键帽 / 操作键 / 主字 / 按下态 / 分类选中块 / 气泡键帽 / bgLight /
+ *              反应栏芯片块 / 滑块胶囊 / 切换输入法胶囊改走 ColorSchemePrefs
+ *              .keyboardSurfaces（neutral 色板 tone 映射，无色=定稿数组）；
+ *              「发送反应」键帽改 accentContainer（强调色衍生）；非 ACT_REACT 的
+ *              STYLE_LIGHT 特例灰与错误兜底视图保持原值。
  *   2026-10-25 删除键/回车键改用客户提供的 SVG（ic_backspace 21×13、ic_enter 21×11），
  *              统一走 drawBitmapIcon() 按主题色着色，删除旧的手绘回车图标；
  *              新增长按删除连续退格（420ms 触发后每 70ms 一发，松手/取消立即停止）；
@@ -120,7 +267,8 @@ import java.util.List;
  *   2026-10-31 新增「键盘模式」（化学输入 / 普通输入）：
  *              普通字母页按 177-751（Q 行数字、A 行符号、Z 行 @·#、拼｜英 功能行、123 键）；
  *              普通符号页按 177-893（常用/中文/英文/其他 四分类，3×3 网格）；
- *              数字键盘页按 181-1791（左侧 +-×÷=% 白卡 + 3 列数字 + 符号/空格/⌫/回车），仅普通模式；
+ *              数字键盘页按 181-1791（左侧 +-×÷=% 白卡 + 3 列数字 + 符号/空格/⌫/回车），
+ *              普通模式与化学键盘「123」键共用；
  *              工具栏页按 177-952（应用设置 / 键盘模式 两张白卡 + 返回键盘）；
  *              所有页底部统一为三芯片行：选择键盘模式｜当前模式 / 工具栏（工具栏页为返回键盘）/ ⇌ 切换输入法；
  *              所有圆角改走 Capsule G2 连续圆角（2026-11-03，Kyant0，Apache-2.0）。
@@ -227,8 +375,32 @@ import java.util.List;
  *              （越界阻力 -expm1(-0.55·d/viewport)、0.998/ms 指数惯性、临界阻尼弹簧 ω=√150）：
  *              拖到两端可继续拉出并越拉越沉，松手回弹；惯性撞边界时把越界量交给弹簧，
  *              弹簧越过边界时把速度还给内容继续惯性；配平态方程式同样参与回弹并加裁剪。
+ *   2026-12-13 键盘配色（客户要求）：浅色底板 #E0E0E0 → #E5E6E8、操作键 #C9C9C9 → #CECFD1；
+ *              深浅色都删除键帽下阴影（shadowColor 与 letterShadow 全透明，回车 accent 键
+ *              下缘不绘制；「发生反应」键蓝色下缘属键帽设计保留）。
+ *   2026-12-13 回车键标签自适应：setEnterLabel 按编辑器 imeOptions 显示
+ *              发送/搜索/前往/完成/下一步/上一步/换行（JhfImeService.onStartInputView 下发），
+ *              普通/九键/数字/符号页与 tab 网格回车键同步生效。
+ *              同日客户要求：删除回车图标，键面一律以汉字表示功能（默认「换行」；
+ *              公式模式「发送」键仍用发送图标）。
+ *   2026-12-16 客户反馈普通键盘「，/。」键两处：① 键帽是操作键灰底（浅 #CECFD1 / 深 #414141），
+ *              与相邻字母键不同色；② 键帽上只画得出「，」，「。」从未出现。根因：该键由 sp()
+ *              造出来时 style = STYLE_SPECIAL，绘制层按 opKey 走 bgSpecial；而「。」只写在 alt 里，
+ *              alt 只有普通字母键（normalLetterKey 分支）才画右上角角标。改法：style 改回
+ *              STYLE_NORMAL 走 bgNormal 与同一支描边画笔，字号固定 18sp 保持功能行观感；
+ *              置 stackChem = true 并补 chem = 「。」，启用绘制层原有的「同轴上下堆叠」分支
+ *              （此前没有任何键置位，该分支是死代码）。
+ *   2026-12-16 stackChem 分支重排：「，/。」两字改为按**墨迹**上下堆叠、整体在 35dp 键内垂直居中
+ *              （原实现字号 10sp 偏小、且把次字放在键心下方 9dp 处，两字挤在键底）；
+ *              次字 13sp（主字 18sp 的 0.72），行间空隙 2.5dp，主字绘制中心同步上移；
+ *              次字改用主字同色（chemPaint 常态是主题色，那是给化学符号角标用的）。
  */
+// 键盘只在代码里 new 出来（不走 XML），构造器签名无需符合 tools 约定；
+// 触摸是整块自绘手势区，不存在可聚焦的点击目标，故不实现 performClick。
+@android.annotation.SuppressLint({"ViewConstructor", "ClickableViewAccessibility"})
 public class ChemKeyboardView extends View {
+
+    private static final String TAG = "ChemKeyboardView";
 
     public interface Listener {
         void onChar(String s);
@@ -257,6 +429,10 @@ public class ChemKeyboardView extends View {
 
         /** 页切换（字母 / 符号 / 数字 / 工具栏）：服务侧据此刷新候选栏左芯片文案。 */
         default void onPageChanged() {
+        }
+
+        /** 数字页计算器（2026-12-19）：式子 / 结果变化，服务侧刷新候选栏芯片；result=null 表示隐藏。 */
+        default void onCalcChanged(String expr, String result) {
         }
 
         /**
@@ -288,6 +464,33 @@ public class ChemKeyboardView extends View {
          * 并隐藏候选栏原有的功能按钮；确认或撤销回到编辑态后恢复原有按钮。
          */
         default void onReactionStateChanged(boolean balanced) {
+        }
+
+        /**
+         * 请求显示反应选择浮层（2026-12-15）。
+         * 服务侧把 Miuix ComposeView 加到 inputHost（与 ResizeOverlay / ClipPanel 同模式），
+         * 避免 Dialog 窗口在 IME 里的焦点 / 触摸 / token 问题。
+         *
+         * @param onPick 选中回调（which = 方程式下标）；浮层已先被服务侧移除
+         * @return true 表示服务侧已接管；false 时调用方回退 AlertDialog
+         */
+        default boolean showReactionPicker(String[] items,
+                                           android.content.DialogInterface.OnClickListener onPick) {
+            return false;
+        }
+
+        /**
+         * 自动模式反应栏即将展开（2026-12-15）：服务侧先把输入窗口一次性撑高 rowH 像素，
+         * 让键盘卡片随后的逐帧生长只发生在窗口内部，不触发 IME 窗口重排（否则底部键帽抽搐）。
+         *
+         * @return true = 已撑高，可以做高度动画；false = 宿主不参与（如浮窗模式），调用方直接瞬变
+         */
+        default boolean onChemAutoBarExpand(float rowH) {
+            return false;
+        }
+
+        /** 自动模式反应栏已收起：服务侧恢复输入窗口原有高度。 */
+        default void onChemAutoBarCollapsed() {
         }
     }
 
@@ -339,6 +542,8 @@ public class ChemKeyboardView extends View {
     public static final int ACT_CONFIRM = 25;
     /** 配平态「撤销」：取消本次配平，回退到配平前的原始输入（2026-11-08）。 */
     public static final int ACT_UNDO = 26;
+    /** 符号页底栏 En 键：全角 / 半角切换（2026-12-19 CyIME 重构，键盘内部消化）。 */
+    public static final int ACT_SYM_ASCII = 27;
 
     /** 键盘模式（2026-10-31 客户需求）：化学输入法 / 普通输入法，左下角芯片切换。 */
     public static final int MODE_CHEM = 0, MODE_NORMAL = 1;
@@ -425,6 +630,38 @@ public class ChemKeyboardView extends View {
         return accentKey(label, action, 1f);
     }
 
+    /**
+     * 2026-12-13 回车键标签自适应：登记所有可被编辑器 imeOptions 改字的回车键
+     * （公式模式「发送」按钮语义固定，不登记）。
+     */
+    private final java.util.List<Key> enterKeys = new java.util.ArrayList<>();
+    private String enterLabel = "换行";
+
+    private Key enterKey(String label, float weight) {
+        Key k = accentKey(label, ACT_ENTER, weight);
+        enterKeys.add(k);
+        return k;
+    }
+
+    private Key enterKey(String label) {
+        Key k = accentKey(label, ACT_ENTER);
+        enterKeys.add(k);
+        return k;
+    }
+
+    /**
+     * 设置回车键文字（JhfImeService 按输入框 EditorInfo 下发）：
+     * 发送 / 换行 / 搜索 / 前往 / 完成 / 下一步 / 上一步；null 或空回退「换行」。
+     * 2026-12-13 客户要求：回车键删除图标，一律以汉字表示功能。
+     */
+    public void setEnterLabel(String label) {
+        String s = (label == null || label.isEmpty()) ? "换行" : label;
+        if (s.equals(enterLabel)) return;
+        enterLabel = s;
+        for (Key k : enterKeys) k.label = s;
+        invalidate();
+    }
+
     private static Key accentKey(String label, int action, float weight) {
         Key key = sp(label, action, weight);
         key.style = STYLE_ACCENT;
@@ -438,10 +675,91 @@ public class ChemKeyboardView extends View {
     // ---------------- 页 / 分类状态 ----------------
     private int page = PAGE_LETTER;
     private int symbolCat = 0;
+    // ---- 符号页重构（2026-12-19，按 CyIME 符号键盘）----
+    /** 手机符号页分类表：常用 / 最近(LRU) / 化学四分类 / CyIME 通用分类（SymbolCategories 供数）。 */
+    private List<SymbolCategories.Cat> boardCats;
+    /** 每个分类各自的网格纵向滚动偏移（px），随 rebuildBoard 重建、翻页切换保留。 */
+    private float[] symScroll;
+    /** En（半角）开关：true 时符号按 toHalfWidth 换算显示与上屏。 */
+    private boolean symAscii = false;
+    /** 网格左右滑页进度 -1..1（负=左滑露右邻类，正=右滑露左邻类）。 */
+    private float symPager = 0f;
+    /** 符号页进行中的手势：0=无 1=网格纵滚 2=网格横滑切页 3=底栏 tab 横滚。 */
+    private int symGesture = 0;
+    /** 底栏分类卡当前横向滚动偏移（px，0..symTabMaxScroll）。 */
+    private float symTabScrollX = 0f;
+    /** 底栏分类卡内每项左缘前缀和（长度 = 分类数 + 1，末位=总宽）；布局脏时重算。 */
+    private float[] symTabItemX;
+    /** 分类卡总宽 / 可滚动上限（computeSymTabLayout 缓存）。 */
+    private float symTabCardW = 0f, symTabMaxScroll = 0f;
+    /** 手势跟手用的上一帧坐标。 */
+    private float symLastX, symLastY;
+    private VelocityTracker symVT;
+    /** 符号页帧驱动动画状态（2026-12-19）：ValueAnimator 在 IME 窗口内可能不出帧
+     *  （2026-12-15 自动开关的实测教训），统一改 SystemClock 推进 +
+     *  postInvalidateOnAnimation 续帧（advanceSymAnims）。0 / -1 = 无进行中动画。 */
+    private long symScrollAnimStart;
+    private float symScrollAnimFrom, symScrollAnimTo;
+    private int symScrollAnimCat = -1;
+    private long symPagerAnimStart;
+    private float symPagerAnimFrom, symPagerAnimTo;
+    private long symTabAnimStart;
+    private float symTabAnimFrom, symTabAnimTo;
+    /** 底栏横滚手势接管时的滚动起点（越过 slop 那一帧反推，保证跟手不跳）。 */
+    private float symTabScrollStart;
+    /** 半角换算缓存（En 切换 / rebuildBoard 时失效），避免每帧每键新建 List。 */
+    private final ArrayList<List<String>> symHalfCache = new ArrayList<>();
+    private boolean symHalfCacheValid = false;
+    /** 分类卡两端渐隐遮罩画笔（提示可横滚）。 */
+    private final Paint symFadePaint = new Paint();
+
     /** 键盘模式（2026-10-31）：化学输入法 / 普通输入法。 */
     private int mode = MODE_CHEM;
     /** 化学键盘自动模式（2026-11-08）：false=手动（现状），true=自动配平反应。 */
     private boolean chemAutoMode = false;
+    /**
+     * 反应栏展开进度 0..1（2026-12-15）：驱动反应栏那一行的高度与淡入淡出。
+     * 动画期间宿主会先把输入窗口撑高（一次性），卡片再逐帧生长，
+     * 因此逐帧 requestLayout 不会再触发 IME 窗口重排，键帽不会抽搐。
+     */
+    private float autoBarProgress = 0f;
+    private ValueAnimator autoBarAnimator;
+    /** 自动模式开关的视觉进度（2026-12-15）：0=关、1=开；切换时 280ms iOS 缓出过渡。
+     *  进度由自绘帧驱动（见 advanceAutoToggleAnim），不依赖 ValueAnimator——
+     *  IME 窗口内 Animator 可能因系统「动画时长缩放」为 0 或被窗口事务打断而不出帧。 */
+    private float autoTogglePos = 0f;
+    /** 动画起点进度与起始时刻（0 = 无进行中的动画）。 */
+    private float autoToggleFrom = 0f;
+    private long autoToggleAnimStart = 0L;
+    private static final long AUTO_TOGGLE_DUR = 280;
+
+    /**
+     * Miuix 非线性动效曲线（2026-12-15）：反射加载 miuix 的 DecelerateEasing / AccelerateEasing。
+     * 反射而不是直接引用，是因为 build.cmd 手工链的 classpath 不含 miuix / Compose，
+     * javac 会在编译期失败、运行期会在加载键盘时 NoClassDefFoundError；失败即回退到
+     * 视觉等效的 PathInterpolator，两种构建链都能出可用包。
+     */
+    private static Interpolator miuixEasing(String className, float factor, float[] fallback) {
+        try {
+            Class<?> cls = Class.forName(className);
+            final Object easing = cls.getConstructor(float.class).newInstance(factor);
+            final java.lang.reflect.Method transform = cls.getMethod("transform", float.class);
+            return input -> {
+                try {
+                    return (float) transform.invoke(easing, input);
+                } catch (Throwable t) {
+                    return input;
+                }
+            };
+        } catch (Throwable t) {
+            return new PathInterpolator(fallback[0], fallback[1], fallback[2], fallback[3]);
+        }
+    }
+
+    /** 反应栏高度过渡：Miuix 减速曲线（快起缓停），展开与收起同一条。 */
+    private static final Interpolator MIUIX_EASE_ENTER = miuixEasing(
+            "top.yukonga.miuix.kmp.anim.DecelerateEasing", 1.5f,
+            new float[]{0.16f, 0.84f, 0.22f, 1f});
     /** 自动模式输入子状态：false=拼音输入（无符号键面），true=元素英文输入（全符号键面）。 */
     private boolean autoEnglish = false;
     /** 反应状态机：0 编辑中 / 1 已配平。 */
@@ -474,7 +792,7 @@ public class ChemKeyboardView extends View {
     private static final Interpolator TAB_EASE = new PathInterpolator(0.16f, 0.84f, 0.22f, 1f);
     private int tabFrom = -1;
     private float tabT = 1f;
-    private ValueAnimator tabAnimator;
+    private long symSelAnimStart;   // 选中块滑动过渡起始时刻（0 = 无进行中动画）
 
     private List<List<Key>> letterRows;
     private final List<List<List<Key>>> symbolCats = new ArrayList<>();
@@ -494,6 +812,13 @@ public class ChemKeyboardView extends View {
     private final List<List<Key>> toolbarRows = new ArrayList<>();
     /** 普通数字页左侧运算符（+ - × ÷ = %，设计稿 181-1791 的白卡）。 */
     private static final String[] NUMBER_OPS = {"+", "-", "×", "÷", "=", "%"};
+
+    /** 数字页计算器（2026-12-19）：式子由键帽字符逐字喂入，实时重算供候选栏芯片显示。 */
+    private final StringBuilder calcExpr = new StringBuilder();
+    /** 当前式子的运算结果；null 表示无有效结果（式子不完整 / 除零），不显示芯片。 */
+    private String calcResult = null;
+    /** 式子是否已被「=」锁定（2026-12-19 客户确认）：锁定后结果芯片定格保留，等号照常上屏。 */
+    private boolean calcLocked = false;
 
     private boolean shiftOn = false;
     private boolean pinyinMode = true;
@@ -543,8 +868,6 @@ public class ChemKeyboardView extends View {
     /** 反应栏芯片底（浅色 #D7D7D7 / 深色 #484848），与按键底色 Paint 分离。 */
     private final Paint reactChipPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    /** 「发生反应」键专用下描边（#2E73F3），与分类卡的 shadowPaint 分离避免相互污染。 */
-    private final Paint reactShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint letterShadow = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint shadowAccent = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -556,10 +879,12 @@ public class ChemKeyboardView extends View {
     private final Paint pillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     /** 底部切换输入法图标（客户提供的 SVG，已转为 vector drawable）。 */
     private Drawable imeSwitchIcon;
-    /** 删除键 / 回车键图标（客户 2026-10-25 提供的 SVG，随主题色/白字着色）。 */
-    private Drawable backspaceIcon, enterIcon;
-    /** 「发送」键的回车图标（客户 2026-11-08 提供 24×17 SVG，替代原来的「发送」文字）。 */
-    private Drawable enterSendIcon;
+    /** 删除键图标（2026-12-19 改 morphicons 的 Lucide delete 线条图标，随主题色着色）。 */
+    private Drawable backspaceIcon;
+    /** 大写键未触发图标（2026-12-19 morphicons 向上箭头线条图标，随主题色着色）。 */
+    private Drawable shiftIcon;
+    /** 大写键触发后图标（2026-12-19 缩小箭头 + 底部横线，大写开启时替换 shiftIcon，accent 高亮）。 */
+    private Drawable shiftLockedIcon;
     /**
      * 工具栏卡片图标（2026-11-09 换客户新图标）：
      * 设置 / 深浅色（月牙·太阳）/ 键盘调节（箭头方框）/ 键盘模式 / 悬浮键盘（层叠键盘）/ 剪切板。
@@ -571,12 +896,40 @@ public class ChemKeyboardView extends View {
     private final Paint bubbleText = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final RectF rect = new RectF();
     private final RectF rect2 = new RectF();
+    // 绘制路径复用 FontMetrics（2026-12-14）：无参 getFontMetrics() 每次 new 一个对象，
+    // 键盘每帧画几十个键，会持续产生短命垃圾。改用带出参的重载写入复用对象。
+    // 每个使用点独占一个字段：onDraw 会调用各 drawXxx，共用字段会被嵌套调用覆盖。
+    private final Paint.FontMetrics fmHint = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmChip = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmSlot = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmReactionEq = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmKeyLetter = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmKeyChem = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmT9Rail = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmNumOps = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmToolbar = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmSymCat = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmSymCell = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmModePopup = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmSwitcher = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmTab = new Paint.FontMetrics();
+    private final Paint.FontMetrics fmBubble = new Paint.FontMetrics();
     /** G2 连续圆角（2026-11-03，移植 Capsule）：所有圆角共用一个 Path 复用。 */
     private final android.graphics.Path smoothPath = new android.graphics.Path();
-    /** 模式选择浮层（画在键盘 View 内部、左下角芯片上方）。 */
+    /** 模式选择浮层（画在键盘 View 内部、触发按钮上方）。 */
     private boolean modePopupOpen = false;
     private int modePopupPressed = -1;
     private final RectF modePopupBox = new RectF();
+    /** 浮层锚点：触发按钮矩形（空 = 用左下角芯片），气泡底部中心对齐它的顶边中心。 */
+    private final RectF modePopupAnchor = new RectF();
+    /** showModePopupAtView 换算用的临时矩形。 */
+    private final RectF anchorRect = new RectF();
+    /** 显隐动画进度 0..1（2026-12-15，Miuix 减速曲线，自绘帧驱动）与收起标记。 */
+    private float modePopupAnim = 0f;
+    private float modePopupAnimFrom = 0f;
+    private long modePopupAnimStart = 0L;
+    private boolean modePopupClosing = false;
+    private static final long MODE_POPUP_ANIM_DUR = 220;
 
     private int pressedRow = -1, pressedCol = -1;
     private float downX, downY, curX, curY;
@@ -652,9 +1005,19 @@ public class ChemKeyboardView extends View {
     private final Runnable backspaceRepeat = new Runnable() {
         @Override
         public void run() {
-            if (pressedRow < 0 || pressedCol < 0) return;
-            List<Key> keys = rowKeys(pressedRow);
-            if (pressedCol >= keys.size() || keys.get(pressedCol).action != ACT_BACK) return;
+            if (pressedCol < 0) return;
+            boolean ok;
+            if (pressedRow == ROW_TAB) {
+                // 符号页底栏 ⌫：ROW_TAB 是负行号，不能走 rowKeys
+                ok = page == PAGE_SYMBOL && pressedCol == board().size() + 2;
+            } else if (pressedRow >= 0) {
+                List<Key> keys = rowKeys(pressedRow);
+                ok = pressedCol < keys.size() && keys.get(pressedCol).action == ACT_BACK;
+            } else {
+                ok = false;
+            }
+            if (!ok) return;
+            if (page == PAGE_NUMBER) calcBackspace();
             listener.onAction(ACT_BACK);
             handler.postDelayed(this, 70);
         }
@@ -684,9 +1047,9 @@ public class ChemKeyboardView extends View {
         tabW = 116 * d;          // 符号页左侧分类栏宽度 116
         tabGap = 11.5f * d;
         imeSwitchIcon = getContext().getDrawable(R.drawable.ic_ime_switch);
-        backspaceIcon = getContext().getDrawable(R.drawable.ic_backspace);
-        enterIcon = getContext().getDrawable(R.drawable.ic_enter);
-        enterSendIcon = getContext().getDrawable(R.drawable.ic_enter_send);
+        backspaceIcon = getContext().getDrawable(R.drawable.ic_backspace_lucide);
+        shiftIcon = getContext().getDrawable(R.drawable.ic_key_shift_up);
+        shiftLockedIcon = getContext().getDrawable(R.drawable.ic_key_shift_locked);
         t9HideIcon = getContext().getDrawable(R.drawable.ic_chevron_down_small);
         tbIconSettings = getContext().getDrawable(R.drawable.ic_tool_settings);
         tbIconMode = getContext().getDrawable(R.drawable.ic_tool_mode);
@@ -719,9 +1082,14 @@ public class ChemKeyboardView extends View {
     /** 取色结果缓存：壁纸没变就不必反复解码位图。收到壁纸变更广播时置脏。 */
     private static boolean autoResolved = false;
 
+    /** 系统原生壁纸取色缓存（2026-12-15）：与 autoResolved 同生命周期，壁纸变更一并置脏。 */
+    private static boolean systemSeedResolved = false;
+    private static int systemSeedCache = 0;
+
     /** 壁纸换了：丢弃缓存，下次 resolveAutoColors 重新取色。 */
     public static void invalidateAutoColors() {
         autoResolved = false;
+        systemSeedResolved = false;
     }
 
     /**
@@ -759,8 +1127,28 @@ public class ChemKeyboardView extends View {
         autoResolved = true;
     }
 
+    /**
+     * 系统原生壁纸取色（2026-12-15）：官方莫奈种子来源。
+     * 只用系统 API WallpaperManager#getWallpaperColors（Android 8.1+）拿系统基于壁纸
+     * 算好的主/次/三级色，挑最鲜艳的一个，**不做自研位图量化**——这是谷歌原生做法；
+     * 兼容性壁纸取色才走自研量化兜底（见 resolveAutoColors / monetAccent）。
+     * 取不到返回 0。
+     */
+    public static int systemWallpaperSeed(Context ctx) {
+        if (systemSeedResolved) return systemSeedCache;
+        int seed = 0;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            seed = wallpaperColorsSeed(ctx);
+        }
+        systemSeedCache = normalizeAccent(seed);
+        systemSeedResolved = true;
+        return systemSeedCache;
+    }
+
     /** Monet 种子：主/次/三级色里挑最鲜艳、明度适中的那个。 */
     private static int wallpaperColorsSeed(Context ctx) {
+        // WallpaperManager#getWallpaperColors 与 WallpaperColors 均需 API 27；低版本直接放弃这条路径
+        if (Build.VERSION.SDK_INT < 27) return 0;
         try {
             WallpaperManager wm = WallpaperManager.getInstance(ctx);
             WallpaperColors wc = wm.getWallpaperColors(WallpaperManager.FLAG_SYSTEM);
@@ -787,6 +1175,9 @@ public class ChemKeyboardView extends View {
     }
 
     /** 壁纸位图降采样后按色相分桶，取占比最高的鲜艳色。 */
+    @android.annotation.SuppressLint("MissingPermission")
+    // getDrawable() 在部分 ROM 上会因缺 READ_WALLPAPER_INTERNAL 抛 SecurityException，
+    // 但整个方法已有 try-catch(Throwable) 兜底并返回 0，故不申请 MANAGE_EXTERNAL_STORAGE。
     private static int wallpaperBitmapSeed(Context ctx) {
         Bitmap small = null;
         try {
@@ -892,9 +1283,27 @@ public class ChemKeyboardView extends View {
         }
     }
 
+    /** 莫奈壁纸取色（配色方案「莫奈取色」用）：复用自动主题壁纸管线，取不到兜底 #2E73F3。 */
+    public static int monetAccent(Context ctx) {
+        resolveAutoColors(ctx);
+        return autoAccent != 0 ? autoAccent : UiStyle.ACCENT;
+    }
+
+    /** 当前键盘配色方案下标（setThemeColors 记录，applyThemeColors 取结构色用）。 */
+    private int colorIdx = 0;
+    /** 当前方案键面结构色缓存（applyThemeColors 刷新，绘制内取操作键 / 键帽色用）。 */
+    private int[] surfCache = null;
+    /** 「发生反应」键配色（2026-12-15）：键帽 / 字色，配色中枢按同源 MD3 scheme 给。 */
+    private int reactCapC = 0xFFD5E3FF, reactLabelC = 0xFF2E73F3;
+
     public void setThemeColors(String themeId, boolean dark) {
-        // 圆润风格统一用 #2E73F3 强调色（Figma 131-4224），不随四主题变化
-        accent = UiStyle.ACCENT;
+        // 2026-12-14 配色方案：键面强调色随所选方案（无色=#2E73F3 默认；莫奈走壁纸管线；
+        // 固定色相走 MD3 SchemeTonalSpot）。统一开关开着跟随应用配色（ColorSchemePrefs 内处理）。
+        colorIdx = com.jhf.jiehuafa.ui.ColorSchemePrefs.effectiveKeyIndex(
+                getContext().getSharedPreferences("jhf_settings", Context.MODE_PRIVATE));
+        accent = colorIdx == com.jhf.jiehuafa.ui.ColorSchemePrefs.IDX_MONET
+                ? com.jhf.jiehuafa.ui.ColorSchemePrefs.monetSeed(getContext())
+                : com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardAccent(getContext(), dark, 0);
         accentDark = 0xFF115CBE;
         darkMode = dark;
         applyThemeColors();
@@ -918,47 +1327,62 @@ public class ChemKeyboardView extends View {
         tabW = 116f * fs;
         imeH = 28f * fsV;
         padBottom = 3f * fsV;
+        // 2026-12-14 键盘配色随方案（GBoard 式 MD3）：底板 / 键帽 / 操作键 / 主字 / 按下态
+        // / 分类选中块 / 气泡键帽 / bgLight 整套取方案色相的 neutral 色调（无色=定稿数组）。
+        int[] surf = com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardSurfaces(colorIdx, darkMode,
+                colorIdx == com.jhf.jiehuafa.ui.ColorSchemePrefs.IDX_MONET
+                        ? com.jhf.jiehuafa.ui.ColorSchemePrefs.monetSeed(getContext()) : 0);
+        surfCache = surf;
         if (darkMode) {
             // 2026-11-09 新配色（深色）：键盘底板 #252525、字符键键帽 #606060、
-            // 操作键键帽 #414141、下描边 #000000（100%）、主字白、角标 #FFFFFF80
-            kbBg = 0xFF252525;
-            keyBgC = 0xFF606060;
-            keySpecialC = 0xFF414141;
-            labelColor = 0xFFFFFFFF;
-            hintColor = 0xFFFFFFFF;
-            shadowColor = 0xFF000000;
+            // 操作键键帽 #414141、主字白、角标 #FFFFFF80
+            // （2026-12-13 客户要求删除键帽下描边 #000000）。
+            kbBg = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_BG];
+            keyBgC = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_KEY];
+            keySpecialC = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_SPECIAL];
+            labelColor = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_LABEL];
+            hintColor = labelColor;
+            shadowColor = 0x00000000;
             offColor = 0x80FFFFFF;
-            bgPressed.setColor(0xFF5A5A5A);
             letterShadow.setColor(0xFF000000);
         } else {
-            // 2026-11-09 新配色（浅色）：键盘底板 #E0E0E0、字符键键帽 #FFFFFF、
-            // 操作键键帽 #C9C9C9、下描边 黑 20%/40%、主字黑
-            kbBg = 0xFFE0E0E0;
-            keyBgC = 0xFFFFFFFF;
-            keySpecialC = 0xFFC9C9C9;
-            labelColor = 0xFF000000;
-            hintColor = 0xFF000000;
-            shadowColor = 0x66000000;
+            // 2026-11-09 新配色（浅色）：字符键键帽 #FFFFFF、操作键键帽 #CECFD1、主字黑。
+            // 2026-12-13 客户要求：键盘底板 #E0E0E0 → #E5E6E8，操作键 #C9C9C9 → #CECFD1，
+            // 并删除键帽下阴影。
+            kbBg = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_BG];
+            keyBgC = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_KEY];
+            keySpecialC = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_SPECIAL];
+            labelColor = surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_LABEL];
+            hintColor = labelColor;
+            shadowColor = 0x00000000;
             offColor = 0x24000000;
         }
         bgNormal.setColor(keyBgC);
         bgSpecial.setColor(keySpecialC);
         bgAccent.setColor(accent);
-        bgLight.setColor(0xFFCACACA);
-        // 按下态：浅色 #D6D6D6（比底板 #E0E0E0 深一档，白键按下仍能看出形状）/ 深 #5A5A5A
-        bgPressed.setColor(darkMode ? 0xFF5A5A5A : 0xFFD6D6D6);
+        // 「发生反应」键（2026-12-15）：不再用 accent 二次派生容器，改由配色中枢按同源
+        // MD3 scheme 给出「键帽 primaryContainer / 字色 primary」，无色方案=定稿值。
+        // 下描边已随「删除键帽阴影」一并去掉（与其他键帽统一）。
+        int[] reactColors = com.jhf.jiehuafa.ui.ColorSchemePrefs.reactKeyColors(
+                getContext(), colorIdx, darkMode);
+        reactCapC = reactColors[0];
+        reactLabelC = reactColors[1];
+        bgLight.setColor(surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_LIGHT]);
+        // 按下态：比底板深一档（浅色白键按下仍能看出形状）
+        bgPressed.setColor(surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_PRESSED]);
         shadowPaint.setColor(shadowColor);
-        // 键下描边（2026-11-09 新配色）：浅色 字符键 黑 20% / 操作键 黑 40%；深色统一纯黑
-        letterShadow.setColor(darkMode ? 0xFF000000 : 0x33000000);
-        // 回车键下描边：浅色 #003376 / 深色 #00142F（回车键帽统一 #2E73F3）
-        shadowAccent.setColor(darkMode ? 0xFF00142F : 0xFF003376);
-        // 分类选中块：按 187-1873/188-2117 浅灰 #EAEAEA + 黑字（深色取 #5A5A5A）
-        bgTabSel.setColor(darkMode ? 0xFF5A5A5A : 0xFFEAEAEA);
+        // 键下描边：2026-12-13 客户要求深浅色都删除键帽阴影（全透明）。
+        letterShadow.setColor(0x00000000);
+        // 回车键下描边：无色方案保持定稿值（浅 #003376 / 深 #00142F）；其他配色方案
+        // 走 MD3 主色板同色相压暗派生（ColorSchemePrefs.accentShadow）
+        shadowAccent.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.accentShadow(accent, darkMode));
+        // 分类选中块：187-1873/188-2117 层级不变，色相随方案
+        bgTabSel.setColor(surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_TABSEL]);
         textPaint.setColor(labelColor);
         hintPaint.setColor(labelColor);
         chemPaint.setColor(accent);
-        // 长按字符气泡键帽跟随字符键：浅 #FFFFFF / 深 #606060（外阴影不变）
-        bubblePaint.setColor(darkMode ? 0xFF606060 : 0xFFFFFFFF);
+        // 长按字符气泡键帽跟随字符键（外阴影不变）
+        bubblePaint.setColor(surf[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_BUBBLE]);
         bubbleBorder.setColor(accent);
         bubbleText.setColor(labelColor);
         dividerPaint.setColor(darkMode ? 0x1AFFFFFF : 0x14000000);
@@ -1008,9 +1432,25 @@ public class ChemKeyboardView extends View {
         splitRightRows.add(row(keyOf(r2, "V"), keyOf(r2, "B"), keyOf(r2, "N"),
                 keyOf(r2, "M"), withWeight(keyOf(r2, "⌫"), 2.2f)));
 
-        Key space = keyOf(rf, "空格");
-        splitLeftRows.add(row(keyOfAction(rf, ACT_MODE), keyOf(rf, "，"), space));
-        splitRightRows.add(row(space, keyOfAction(rf, ACT_ENTER)));
+        // 功能行（2026-12-19 化学行含 123 键）：左 = 前两颗功能键 + 空格，右 = 空格 + 其余键
+        // （与平板分离同一规则）；原先照普通分体参考图取不存在的「，」会留下 null 键。
+        List<Key> fk = new ArrayList<>();
+        for (Key k : rf) if (k != null && !k.spacer) fk.add(k);
+        Key space = keyOf(fk, "空格");
+        if (space != null) {
+            List<Key> left = new ArrayList<>();
+            left.add(fk.get(0));
+            if (fk.size() > 1) left.add(fk.get(1));
+            left.add(space);
+            List<Key> right = new ArrayList<>();
+            right.add(space);
+            for (int i = 2; i < fk.size(); i++) if (fk.get(i) != space) right.add(fk.get(i));
+            splitLeftRows.add(left);
+            splitRightRows.add(right);
+        } else {
+            splitLeftRows.add(row(keyOfAction(rf, ACT_MODE), keyOf(rf, "，"), space));
+            splitRightRows.add(row(space, keyOfAction(rf, ACT_ENTER)));
+        }
 
         for (int i = 0; i < splitLeftRows.size(); i++) {
             List<Key> both = new ArrayList<>(splitLeftRows.get(i));
@@ -1166,19 +1606,25 @@ public class ChemKeyboardView extends View {
                 mk("M", "%", "‰"),
                 sp("⌫", ACT_BACK)));
 
-        // 功能行一比一复刻设计稿（手动模式 design）：拼｜素 78 · 自动模式开关 85 · 空格 · 发送 85。
+        // 功能行比照设计稿（手动模式 design）：拼｜素 78 · 自动模式开关 85 · 空格 117 · 发送 85。
         // 2026-11-08 开关置于「拼｜素」右侧，与设计稿顺序一致；
         // 三颗功能键字号与自动模式统一 17sp（手动模式原来 20sp，明显偏大）。
+        // 2026-12-19 客户要求：空格与回车「发送」之间插入「123」数字键，样式同普通键盘 123 键
+        // （STYLE_SPECIAL 灰底操作键、17sp、权重 47）；其余键权重不动，5 键按总权 412 等比铺满本行。
         Key langKey = sp("拼｜素", ACT_MODE, 78f);
         langKey.textSize = 17f;
         Key autoSw = sp("", ACT_AUTO_TOGGLE, 85f);
         autoSw.switchToggle = true;
         Key spaceKey = sp("空格", ACT_SPACE, 117f);
         spaceKey.textSize = 17f;
+        Key numKey = sp("123", ACT_NUM, 47f);
+        numKey.textSize = 17f;
         Key sendKey = accentKey("发送", ACT_ENTER, 85f);
         sendKey.textSize = 17f;
-        letterRows.add(row(langKey, autoSw, spaceKey, sendKey));
+        letterRows.add(row(langKey, autoSw, spaceKey, numKey, sendKey));
 
+        // 2026-12-19 字母三排对齐普通输入法排版（客户要求）：见 applyNormalLetterMetrics。
+        applyNormalLetterMetrics(letterRows);
     }
 
     /** 自动模式两套键面：拼音（无化学符号角标）与元素英文（完整化学符号）。 */
@@ -1204,8 +1650,10 @@ public class ChemKeyboardView extends View {
                 mk("B", null, null), mk("N", null, null), mk("M", null, null),
                 sp("⌫", ACT_BACK)));
         autoPinyinRows.add(autoFuncRow());
+        // 2026-12-19 与手动字母页同套普通输入法排版（字母 33、A 行缩进、⇧/⌫ 加宽）。
+        applyNormalLetterMetrics(autoPinyinRows);
 
-        // 元素英文子状态：复用现有化学字母页的三排（带符号角标）+ 自动功能行
+        // 元素英文子状态：复用现有化学字母页的三排（带符号角标，已含普通输入法排版）+ 自动功能行
         autoEnglishRows = new ArrayList<>();
         autoEnglishRows.add(new ArrayList<>(letterRows.get(0)));
         autoEnglishRows.add(new ArrayList<>(letterRows.get(1)));
@@ -1263,14 +1711,24 @@ public class ChemKeyboardView extends View {
 
         // 功能行：拼｜英 78 · ，/。 35 · 122 · 47 · 回车 65（177-751 autoWrapper4）
         // 2026-11-09 逗号键归类为操作键（#C9C9C9 / 深 #414141），不再用字符键底色
+        // 2026-12-16 客户反馈两处：① 该键灰底与相邻字母键不一致，要跟字母键同款键帽；
+        //            ② 键帽上只有「，」看不到「。」。据此：
+        //            改回 STYLE_NORMAL（绘制层按 bgNormal 出键底，描边与字母键同一支画笔）；
+        //            字号仍固定 18sp（STYLE_NORMAL 默认会取 20sp，比功能行大一号）；
+        //            stackChem + chem = 「。」 启用绘制层已有的「同轴上下堆叠」分支
+        //            （此前没有任何键置位，该分支是死代码）。
         Key comma = sp("，", 0, 35f);
         comma.alt = "。";
+        comma.style = STYLE_NORMAL;
+        comma.textSize = 18f;
+        comma.chem = "。";
+        comma.stackChem = true;
         normalLetterRows.add(row(
                 sp("拼｜英", ACT_LANG, 78f),
                 comma,
                 sp("空格", ACT_SPACE, 122f),
                 sp("123", ACT_NUM, 47f),
-                accentKey("←", ACT_ENTER, 65f)));
+                enterKey("换行", 65f)));
 
     }
 
@@ -1281,6 +1739,29 @@ public class ChemKeyboardView extends View {
         // 行内间距按「填满可用宽度」自适应，正好复现原稿 6.3 / 7.9 / 3.3 的三行间距。
         key.weight = 33f;
         return key;
+    }
+
+    /**
+     * 2026-12-19 化学键盘字母三排对齐普通输入法（客户要求：两套键盘字母键帽排版统一）：
+     * 与普通字母页（177-751）同款度量——字母键权重 33、A 行左右缩进 13 / 14、
+     * Z 行首尾缩进 1 / 1 且 ⇧ 45 / ⌫ 46；布局走 keyRectRaw 普通字母页分支
+     * （键宽固定为 weight × fs，行内剩余宽换算为间隙，三行键宽一致、标准错位）。
+     */
+    private static void applyNormalLetterMetrics(List<List<Key>> rows) {
+        if (rows == null || rows.size() < 3) return;
+        for (int r = 0; r < 3; r++) {
+            for (Key k : rows.get(r)) {
+                if (k != null && k.style == STYLE_NORMAL) k.weight = 33f;
+            }
+        }
+        Key shift = keyOfAction(rows.get(2), ACT_SHIFT);
+        if (shift != null) shift.weight = 45f;
+        Key del = keyOfAction(rows.get(2), ACT_BACK);
+        if (del != null) del.weight = 46f;
+        rows.get(1).add(0, spacer(13f));
+        rows.get(1).add(spacer(14f));
+        rows.get(2).add(0, spacer(1f));
+        rows.get(2).add(spacer(1f));
     }
 
     /** 占位键：只占宽度、不绘制也不响应触摸（行首缩进用）。 */
@@ -1322,7 +1803,7 @@ public class ChemKeyboardView extends View {
         space.textSize = 20f;
         Key numKey = sp("123", ACT_NUM, 59f);
         numKey.textSize = 17f;
-        t9Rows.add(row(lang, space, numKey, accentKey("←", ACT_ENTER, 69f)));
+        t9Rows.add(row(lang, space, numKey, enterKey("换行", 69f)));
 
     }
 
@@ -1411,15 +1892,15 @@ public class ChemKeyboardView extends View {
     }
 
     /** 普通符号页功能行：空格 125 / ⌫ 35 / 回车 80（px 权重）。 */
-    private static List<Key> symFuncRowPx() {
+    private List<Key> symFuncRowPx() {
         return row(
                 sp("空格", ACT_SPACE, 125f),
                 sp("⌫", ACT_BACK, 35f),
-                accentKey("←", ACT_ENTER, 80f));
+                enterKey("换行", 80f));
     }
 
     /**
-     * 普通输入法数字页（2026-10-31，按 181-1791，仅普通模式）：
+     * 数字页（2026-10-31，按 181-1791；2026-12-19 起普通输入法与化学键盘「123」键共用）：
      * 左侧运算符白卡（+ - × ÷ = %）+ 4 行 × 4 列（1 4 7 / · 2 5 8 0 · 3 6 9 . · 符号 空格 ⌫ 回车）。
      */
     private void buildNumberRows() {
@@ -1429,7 +1910,7 @@ public class ChemKeyboardView extends View {
         numberRows.add(row(num("7"), num("8"), num("9"), sp("⌫", ACT_BACK, 61f)));
         Key slash = sp("/", 0, 71f);
         slash.style = STYLE_SPECIAL;   // 设计稿除号 17sp，比数字小一号
-        numberRows.add(row(slash, num("0"), num("."), accentKey("←", ACT_ENTER, 61f)));
+        numberRows.add(row(slash, num("0"), num("."), enterKey("换行", 61f)));
     }
 
     /** 数字键：宽 71，数字 20sp。 */
@@ -1442,14 +1923,14 @@ public class ChemKeyboardView extends View {
     }
 
     /**
-     * 工具栏页（2026-11-01，按 177-952 / 177-1290 一比一）：
-     * 两行 84×70 白卡（应用设置 / 深色模式 / 键盘模式 / 悬浮键盘），卡片由 drawToolbarCards 绘制；
-     * 返回键盘由候选栏左上「返回」芯片承担。
+     * 工具栏页（2026-12-17，按 216-726 重排）：
+     * 顶栏「返回」胶囊 + ⌄ 收起圆钮 + 分隔线，其下 4 列 × 2 行共 6 张白卡，
+     * 顶栏与卡片均由 drawToolbarCards 绘制，本方法只占两行行高。
      */
     private void buildToolbarRows() {
         toolbarRows.clear();
-        toolbarRows.add(row(spacer(1f)));   // 卡片第 1 行（上距 37、高 70）
-        toolbarRows.add(row(spacer(1f)));   // 卡片第 2 行（上距 20、高 70）
+        toolbarRows.add(row(spacer(1f)));   // 卡片第 1 行（高 86）
+        toolbarRows.add(row(spacer(1f)));   // 卡片第 2 行（行距 10、高 86）
     }
 
     @SafeVarargs
@@ -1464,12 +1945,12 @@ public class ChemKeyboardView extends View {
         return key;
     }
 
-    private static List<Key> symFuncRow() {
+    private List<Key> symFuncRow() {
         // 按新版 Figma 131-4224：空格 125 / ⌫ 35 / ← 80（总宽 240，比例 1.5625 : 0.4375 : 1）
         return row(
                 sp("空格", ACT_SPACE, 1.5625f),
                 sp("⌫", ACT_BACK, 0.4375f),
-                accentKey("←", ACT_ENTER));
+                enterKey("换行"));
     }
 
     // ---------------- 对外控制 ----------------
@@ -1482,32 +1963,328 @@ public class ChemKeyboardView extends View {
         return symbolCat;
     }
 
+    // ==================== 符号页网格（2026-12-19 按 CyIME 符号键盘重构） ====================
+
+    /** 符号页网格列数 / 可见行数（其余行在可见窗内纵向连续滚动，上下按网格区裁剪）。 */
+    private static final int SYM_COLS = 6, SYM_SHOWN_ROWS = 4;
+    /** 符号页手势类型：无 / 网格纵滚 / 网格横滑切页 / 底栏分类卡横滚。 */
+    private static final int SYM_G_NONE = 0, SYM_G_SCROLL = 1, SYM_G_PAGER = 2, SYM_G_TABS = 3;
+
+    /** 重建符号页分类表：重新注入最近使用 LRU、保留各分类滚动位置、钳制选中分类。 */
+    private void rebuildBoard() {
+        List<SymbolCategories.Cat> cats =
+                SymbolCategories.build(SymbolCategories.loadRecent(getContext()));
+        float[] ns = new float[cats.size()];
+        if (symScroll != null) {
+            System.arraycopy(symScroll, 0, ns, 0, Math.min(symScroll.length, ns.length));
+        }
+        symScroll = ns;
+        boardCats = cats;
+        if (symbolCat >= cats.size()) symbolCat = cats.size() - 1;
+        symHalfCacheValid = false;
+        computeSymTabLayout();
+    }
+
+    /** 分类表懒加载（切到符号页 / 上屏记录后的首次访问触发）。 */
+    private List<SymbolCategories.Cat> board() {
+        if (boardCats == null) rebuildBoard();
+        return boardCats;
+    }
+
+    /** 某分类在当前 En（半角）状态下的符号序列：无映射的字符保持原样。 */
+    private List<String> symSyms(int cat) {
+        List<SymbolCategories.Cat> b = board();
+        if (cat < 0 || cat >= b.size()) return new ArrayList<>();
+        if (!symAscii) return b.get(cat).symbols;
+        // 半角态在每帧每键的热路径上（keyRect→rowKeys→symKeysOf），整表缓存一次
+        if (!symHalfCacheValid || symHalfCache.size() != b.size()) {
+            symHalfCache.clear();
+            for (SymbolCategories.Cat c : b) {
+                List<String> out = new ArrayList<>(c.symbols.size());
+                for (String s : c.symbols) {
+                    String h = SymbolCategories.toHalfWidth(s);
+                    out.add(h != null ? h : s);
+                }
+                symHalfCache.add(out);
+            }
+            symHalfCacheValid = true;
+        }
+        return symHalfCache.get(cat);
+    }
+
+    /** 网格行距（2026-12-19 客户要求键盘高度不得因符号页改变）：由统一高度反推——
+     *  可用空间 = 统一高度 - 上下边距 - 底栏 - 间隙，均分 4 行；键高 = 行距 - 行隙 8。
+     *  符号页因此是「适配高度」而非「决定高度」，uniformKeyboardH 不再计入它。 */
+    private float symStepY() {
+        float avail = uniformH - 6f * fsV - 8f * fsV - symBarH() - 9f * fsV;
+        return Math.max(24f * fsV, avail / SYM_SHOWN_ROWS);
+    }
+
+    /** 网格顶（页面顶 padding + 统一高度顶部补白），底栏坐标推导的基准。 */
+    private float symGridTop() {
+        return padTopPx() + topExtraPx();
+    }
+
+    /** 单列键宽与一页网格总宽（含列距），横滑切页的位移基准。 */
+    private float symKeyW() {
+        return (contentW - 2 * padH - (SYM_COLS - 1) * 8f * fs) / SYM_COLS;
+    }
+
+    private float symPageW() {
+        return SYM_COLS * (symKeyW() + 8f * fs);
+    }
+
+    /** 某分类可滚动上限：（总行 - 可见行）× 行距。 */
+    private float symMaxScroll(int cat) {
+        int n = symSyms(cat).size();
+        int totalRows = (n + SYM_COLS - 1) / SYM_COLS;
+        return Math.max(0f, (totalRows - SYM_SHOWN_ROWS) * symStepY());
+    }
+
+    private float clampSymScroll(int cat, float v) {
+        return Math.max(0f, Math.min(v, symMaxScroll(cat)));
+    }
+
+    /** 某分类网格某行的键（从滚动位置对应的可见起始行取 SYM_COLS 个）。 */
+    private List<Key> symKeysOf(int cat, int row) {
+        List<String> syms = symSyms(cat);
+        List<Key> out = new ArrayList<>(SYM_COLS);
+        float step = symStepY();
+        float scroll = (symScroll != null && cat >= 0 && cat < symScroll.length)
+                ? symScroll[cat] : 0f;
+        int base = ((step > 0f ? (int) Math.floor(scroll / step) : 0) + row) * SYM_COLS;
+        for (int c = 0; c < SYM_COLS; c++) {
+            int idx = base + c;
+            if (idx >= syms.size()) break;
+            out.add(sym(syms.get(idx)));
+        }
+        return out;
+    }
+
+    /** 网格行键（横滑切页中拼上邻类同行键共 12 键；无邻类时保持 6 键做橡皮筋）。 */
+    private List<Key> symRowKeys(int row) {
+        List<Key> cur = symKeysOf(symbolCat, row);
+        if (symPager == 0f) return cur;
+        List<Key> out = new ArrayList<>(cur);
+        if (symPager > 0f) {
+            int prev = symbolCat - 1;
+            if (prev >= 0) out.addAll(0, symKeysOf(prev, row));
+        } else {
+            int next = symbolCat + 1;
+            if (next < board().size()) out.addAll(symKeysOf(next, row));
+        }
+        return out;
+    }
+
+
+
+    // ---- 底栏：123 键帽 + 分类横滚卡 + En 键帽 + ⌫ 键帽（ROW_TAB 统一索引） ----
+
+    private float symBarGap() {
+        return 8f * fs;
+    }
+
+    private float symW123() {
+        return 52f * fs;
+    }
+
+    private float symWEn() {
+        return 48f * fs;
+    }
+
+    private float symWDel() {
+        return 52f * fs;
+    }
+
+    /** 底栏顶缘（绝对 y）：可见窗下方 9 间距（2026-12-19 功能行已删除）。 */
+    private float symBarTop() {
+        return symGridTop() + SYM_SHOWN_ROWS * symStepY() + 9f * fsV;
+    }
+
+    private float symBarH() {
+        return 40f * fsV;
+    }
+
+    private float symTabCardLeft() {
+        return contentLeft + padH + symW123() + symBarGap();
+    }
+
+    private float symTabCardRight() {
+        return contentLeft + contentW - padH - symWEn() - symWDel() - 2 * symBarGap();
+    }
+
+    /** 底栏分类卡布局：项宽 = max(40, 17sp 字宽 + 20)，缓存前缀和、卡宽与滚动上限。 */
+    private void computeSymTabLayout() {
+        List<SymbolCategories.Cat> b = board();
+        int n = b.size();
+        if (symTabItemX == null || symTabItemX.length < n + 1) symTabItemX = new float[n + 1];
+        tabPaint.setTextSize(17 * fsText);
+        float x = 0f;
+        for (int i = 0; i < n; i++) {
+            symTabItemX[i] = x;
+            float iw = Math.max(40f * fs, tabPaint.measureText(b.get(i).name) + 20f * fs);
+            x += iw;
+        }
+        symTabItemX[n] = x;
+        symTabCardW = Math.max(0f, symTabCardRight() - symTabCardLeft());
+        symTabMaxScroll = Math.max(0f, x - symTabCardW);
+        symTabScrollX = clamp(symTabScrollX, 0f, symTabMaxScroll);
+    }
+
+    /** 切类后把选中项滚到分类卡中部（CyIME 行为，即时生效）。 */
+    private void followSymTabScroll() {
+        computeSymTabLayout();
+        if (symbolCat < 0 || symbolCat >= board().size()) return;
+        float itemW = symTabItemX[symbolCat + 1] - symTabItemX[symbolCat];
+        symTabScrollX = clamp(symTabItemX[symbolCat] - symTabCardW / 2f + itemW / 2f,
+                0f, symTabMaxScroll);
+    }
+
+    /** 符号页手势接管阈值（沿用反应栏 slop，保底 6dp）。 */
+    private float symSlop() {
+        return Math.max(reactTouchSlop, 6f * d);
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(v, hi));
+    }
+
+    /** 手势松手收口：纵滚按速度吸附整行、横滑按位移/速度判定切类、底栏横滚直接定格。 */
+    private void finishSymGesture() {
+        int g = symGesture;
+        symGesture = SYM_G_NONE;
+        pressedRow = -1;
+        pressedCol = -1;
+        swipeFired = false;
+        bubbleChar = null;
+        dismissPopup();
+        float vx = 0f, vy = 0f;
+        if (symVT != null) {
+            symVT.computeCurrentVelocity(1000);
+            vx = symVT.getXVelocity();
+            vy = symVT.getYVelocity();
+        }
+        float glide = 0.11f * d;   // 惯性滑行系数，与反应栏滚动同手感
+        if (g == SYM_G_SCROLL && symScroll != null && symbolCat < symScroll.length) {
+            // 惯性滑行到预测落点即停，不吸附整行（2026-12-19 客户要求自由停）
+            animateSymScroll(clampSymScroll(symbolCat, symScroll[symbolCat] - vy * glide));
+        } else if (g == SYM_G_PAGER) {
+            int n = board().size();
+            int target = symbolCat + (symPager > 0f ? -1 : 1);
+            boolean flip = Math.abs(symPager) > 0.34f || Math.abs(vx) > 700f * d;
+            if (flip && target >= 0 && target < n) {
+                setSymbolCategory(target);
+                // 切类后把 pager 归到「新当前页」坐标系（pager∓1），
+                // 动画从原邻页位置连续滑入 0，不跳页
+                symPager += symPager > 0f ? -1f : 1f;
+            }
+            animateSymPager(0f);
+        } else if (g == SYM_G_TABS) {
+            animateSymTabScroll(symTabScrollX - vx * glide);
+        }
+        invalidate();
+    }
+
+    private void animateSymScroll(float target) {
+        float from = symScroll[symbolCat];
+        if (Math.abs(target - from) < 0.5f) {
+            symScroll[symbolCat] = target;
+            symScrollAnimCat = -1;
+            return;
+        }
+        symScrollAnimCat = symbolCat;
+        symScrollAnimFrom = from;
+        symScrollAnimTo = target;
+        symScrollAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    private void animateSymPager(float target) {
+        if (Math.abs(target - symPager) < 0.002f) {
+            symPager = target;
+            symPagerAnimStart = 0L;
+            return;
+        }
+        symPagerAnimFrom = symPager;
+        symPagerAnimTo = target;
+        symPagerAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    /** 底栏横滚惯性收口（任务栏手感：松手按速度滑行一段再停）。 */
+    private void animateSymTabScroll(float target) {
+        target = clamp(target, 0f, symTabMaxScroll);
+        if (Math.abs(target - symTabScrollX) < 0.5f) {
+            symTabScrollX = target;
+            symTabAnimStart = 0L;
+            return;
+        }
+        symTabAnimFrom = symTabScrollX;
+        symTabAnimTo = target;
+        symTabAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    /**
+     * 符号页四路动画（选中块 / 纵滚 / 切页 / 底栏横滚）的帧驱动推进：
+     * onDraw 每帧调用一次，未结束就 postInvalidateOnAnimation 安排下一帧。
+     * 与 advanceAutoToggleAnim 同源：不依赖 ValueAnimator（IME 窗口内可能不出帧）。
+     */
+    private void advanceSymAnims() {
+        long now = SystemClock.uptimeMillis();
+        boolean more = false;
+        if (symSelAnimStart != 0L) {
+            float t = (now - symSelAnimStart) / (float) TAB_DUR;
+            if (t >= 1f) {
+                tabT = 1f;
+                tabFrom = -1;
+                symSelAnimStart = 0L;
+            } else {
+                tabT = TAB_EASE.getInterpolation(t);
+                more = true;
+            }
+        }
+        if (symScrollAnimCat >= 0) {
+            float t = (now - symScrollAnimStart) / (float) TAB_DUR;
+            float v = t >= 1f ? symScrollAnimTo
+                    : symScrollAnimFrom + (symScrollAnimTo - symScrollAnimFrom)
+                    * TAB_EASE.getInterpolation(Math.max(0f, t));
+            if (symScroll != null && symScrollAnimCat < symScroll.length) {
+                symScroll[symScrollAnimCat] = v;
+            }
+            if (t >= 1f) symScrollAnimCat = -1;
+            else more = true;
+        }
+        if (symPagerAnimStart != 0L) {
+            float t = (now - symPagerAnimStart) / (float) TAB_DUR;
+            symPager = t >= 1f ? symPagerAnimTo
+                    : symPagerAnimFrom + (symPagerAnimTo - symPagerAnimFrom)
+                    * TAB_EASE.getInterpolation(Math.max(0f, t));
+            if (t >= 1f) symPagerAnimStart = 0L;
+            else more = true;
+        }
+        if (symTabAnimStart != 0L) {
+            float t = (now - symTabAnimStart) / (float) TAB_DUR;
+            symTabScrollX = clamp(t >= 1f ? symTabAnimTo
+                    : symTabAnimFrom + (symTabAnimTo - symTabAnimFrom)
+                    * TAB_EASE.getInterpolation(Math.max(0f, t)), 0f, symTabMaxScroll);
+            if (t >= 1f) symTabAnimStart = 0L;
+            else more = true;
+        }
+        if (more) postInvalidateOnAnimation();
+    }
+
     /**
      * 切换符号分类。2026-10-29 增加导航块滑动过渡：新块从旧块位置平滑移到新位置，
      * 分类字色同步交叉渐变，时长 240ms、缓出曲线。
      */
     public void setSymbolCategory(int index) {
-        if (index < 0 || index >= currentSymCats().size() || index == symbolCat) return;
-        if (tabAnimator != null) tabAnimator.cancel();   // 先停旧动画，免得它的收尾把 from 清掉
+        if (index < 0 || index >= board().size() || index == symbolCat) return;
         tabFrom = symbolCat;
         tabT = 0f;
+        symSelAnimStart = SystemClock.uptimeMillis();
         symbolCat = index;
-        tabAnimator = ValueAnimator.ofFloat(0f, 1f);
-        tabAnimator.setDuration(TAB_DUR);
-        tabAnimator.setInterpolator(TAB_EASE);
-        tabAnimator.addUpdateListener(a -> {
-            tabT = (float) a.getAnimatedValue();
-            invalidate();
-        });
-        tabAnimator.addListener(new AnimatorListenerAdapter() {
-            @Override
-            public void onAnimationEnd(Animator a) {
-                tabFrom = -1;
-                tabT = 1f;
-                invalidate();
-            }
-        });
-        tabAnimator.start();
+        followSymTabScroll();   // 选中项滚入分类卡可视区（任务栏行为）
         invalidate();
     }
 
@@ -1516,16 +2293,28 @@ public class ChemKeyboardView extends View {
         setPage(page == PAGE_LETTER ? PAGE_SYMBOL : PAGE_LETTER);
     }
 
-    /** 切页（2026-10-31）：数字页仅普通输入法可进入，切页后立即重排并通知服务侧。 */
+    /**
+     * 切页（2026-10-31）：切页后立即重排并通知服务侧。
+     * 2026-12-19 化学键盘字母页新增「123」键：平板合并数字页仍仅普通输入法可进，
+     * 普通数字页 PAGE_NUMBER 对化学模式放开。
+     */
     public void setPage(int p) {
-        if ((p == PAGE_NUMBER || p == PAGE_TAB_NUM) && mode != MODE_NORMAL) p = PAGE_LETTER;
+        if (p == PAGE_TAB_NUM && mode != MODE_NORMAL) p = PAGE_LETTER;
         if (p < PAGE_LETTER || p > PAGE_TAB_NUM) p = PAGE_LETTER;
         if (page == p) return;
+        if (page == PAGE_NUMBER) calcReset();   // 离开数字页：计算器式子作废
         page = p;
         if (page == PAGE_SYMBOL) {
-            int cats = currentSymCats().size();
+            int cats = board().size();
             if (symbolCat >= cats) symbolCat = 0;
+            followSymTabScroll();
         }
+        // 切页后键位与手势作废：清符号页手势与动画状态，避免残留偏移错位
+        symGesture = SYM_G_NONE;
+        symPager = 0f;
+        symScrollAnimCat = -1;
+        symPagerAnimStart = 0L;
+        symTabAnimStart = 0L;
         modePopupOpen = false;
         modePopupPressed = -1;
         extraPointers.clear();   // 切页后键位变了，副指记录作废（2026-11-05）
@@ -1583,6 +2372,12 @@ public class ChemKeyboardView extends View {
         symbolCat = 0;
         tabFrom = -1;
         tabT = 1f;
+        symSelAnimStart = 0L;
+        symGesture = SYM_G_NONE;
+        symPager = 0f;
+        symScrollAnimCat = -1;
+        symPagerAnimStart = 0L;
+        symTabAnimStart = 0L;
         modePopupOpen = false;
         modePopupPressed = -1;
         pressedRow = -1;
@@ -1650,7 +2445,8 @@ public class ChemKeyboardView extends View {
     private int rowCount() {
         switch (page) {
             case PAGE_SYMBOL:
-                return currentSymCats().get(symbolCat).size();
+                // 2026-12-19 CyIME 重构：4 可见行 + 1 溢出行（滚动连续性），全网格行
+                return SYM_SHOWN_ROWS + 1;
             case PAGE_NUMBER:
                 return numberRows.size();
             case PAGE_TOOLBAR:
@@ -1692,7 +2488,8 @@ public class ChemKeyboardView extends View {
     private List<Key> rowKeys(int row) {
         switch (page) {
             case PAGE_SYMBOL:
-                return currentSymCats().get(symbolCat).get(row);
+                // 全网格行（含溢出行与横滑切页拼接）；功能行已删除（2026-12-19）
+                return symRowKeys(row);
             case PAGE_NUMBER:
                 return numberRows.get(row);
             case PAGE_TOOLBAR:
@@ -1713,8 +2510,9 @@ public class ChemKeyboardView extends View {
 
     private float rowH(int row) {
         if (isChipRow(row)) return imeH;
+        if (page == PAGE_SYMBOL) return symStepY() - 8f * fsV;   // 2026-12-19：键高=行距-行隙（统一高度反推）
         if (page == PAGE_NUMBER) return keyH * keyScale;
-        if (page == PAGE_TOOLBAR) return 102f * fsV;  // 216-726：两行 102 高卡片
+        if (page == PAGE_TOOLBAR) return toolbarCardSide();  // 216-726 重排：行高=正方形卡片边长
         if (tabletLetter()) return 69f * fsTab;       // 平板 1210 画板：键高 69
         return rowKeys(row).get(0).style == STYLE_PLAIN ? imeH : keyH * keyScale;
     }
@@ -1722,34 +2520,48 @@ public class ChemKeyboardView extends View {
     /** 反应栏高度（自动模式，含上下边距）：编辑态 / 配平态都是 44dp 芯片 + 上下各 6dp，
      *  保证配平操作前后反应栏高度与纵坐标完全一致（2026-11-08）。 */
     private float reactionBarH() {
-        if (mode != MODE_CHEM || !chemAutoMode) return 0f;
-        return 56f * fsV;
+        if (mode != MODE_CHEM) return 0f;
+        // 2026-12-15 高度过渡：按展开进度插值，动画期间每帧 requestLayout 平滑改变键盘总高
+        return 56f * fsV * autoBarProgress;
     }
 
-    /** 页面上边距：字母 8；符号页 11（187-1873 / 188-2117 / 177-893）；数字 11；工具栏 37（177-952）。 */
+    /** 当前已占用的反应栏高度（px，含动画进度）：宿主据此推算窗口撑高基准（2026-12-15）。 */
+    public float getAutoBarHeight() {
+        return reactionBarH();
+    }
+
+    /** 页面上边距：字母 2fsV（+ 反应栏）；数字 2fsV（与字母页配平，见 rowGap）；符号 6fsV；工具栏 12fsV。 */
     private float padTopPx() {
-        if (page == PAGE_NUMBER) return 11f * fsV;
-        if (page == PAGE_TOOLBAR) return 15f * fsV;   // 216-726：上边距 15
-        if (page == PAGE_SYMBOL) return 11f * fsV;
+        // 2026-12-19 与字母页配平（原 2026-12-15 收紧为 6）：数字页顶边 = padTop + (uniformH − 本页内容高)，
+        // 单独改这里只会在 padTop 与顶部补白之间挪动空白，必须与 rowGap 一起使内容高等于字母页才生效
+        if (page == PAGE_NUMBER) return 2f * fsV;
+        if (page == PAGE_TOOLBAR) return 12f * fsV;   // 216-726 重排：返回/收起在候选栏顶栏，键盘内仅留上边距
+        if (page == PAGE_SYMBOL) return 6f * fsV;     // 2026-12-15 整体收紧：11 → 6
         if (page == PAGE_LETTER && isT9()) return 11f * fsV;   // 225_2 surface padding-top 11
         if (tabletLetter()) return 10f * fsTab;       // 平板 1210 画板：上边距 10
-        return 8f * fsV + reactionBarH();
+        // 2026-12-15 客户要求减小候选栏与第一排键帽的间距：8 → 3 → 2（再紧 1dp）
+        // 字母页是最高页，统一高度由它决定，顶部空白恒等于这里，改别的页或下边距都不会生效
+        return 2f * fsV + reactionBarH();
     }
 
     private float padBottomPx() {
         // 悬浮岛删除后底部留白按 216-207 的设计值 13（原来 11 是给芯片行贴底用的）
+        // 2026-12-15 客户要求整体收紧：13 → 8，键盘总高随之变矮
         if (tabletLetter()) return 28f * fsTab;       // 平板 1210 画板：下边距 28
-        return 13f * fsV;
+        return 8f * fsV;
     }
 
     /** 第 row 行上方的行间距（行 0 取 0）。 */
     private float rowGap(int row) {
         if (row <= 0) return 0f;
-        if (page == PAGE_NUMBER) return 11f * fsV;
-        if (page == PAGE_TOOLBAR) return 8f * fsV;    // 216-726：两排卡片行距 8
+        // 2026-12-19 数字页与字母页上下边界严格对齐（原为固定 8fsV）：
+        // 两页行数相同（4）、行高相同（46fsV），只要行距总和等于字母页的 11+12+12=35fsV，
+        // 内容高就同为 229fsV → 两页顶部补白同时为 0 → 首行顶边与末行底边逐一对齐，键盘总高不变
+        if (page == PAGE_NUMBER) return 35f / (rowCount() - 1) * fsV;
+        if (page == PAGE_TOOLBAR) return 10f * d;     // 与 toolbarCardRect 的卡片行距保持一致（改小会让卡片底部被裁）
         if (page == PAGE_SYMBOL) {
-            // 187-1873 / 188-2117：行距 11 / 12 / 12
-            return (row == 1 ? 11f : 12f) * fsV;
+            // 2026-12-19 CyIME 重构：网格行距统一 8（与 symStepY 的间隙一致）
+            return 8f * fsV;
         }
         if (page == PAGE_LETTER) {
             if (isT9()) {
@@ -1766,7 +2578,7 @@ public class ChemKeyboardView extends View {
     private boolean isPxRow(int row) {
         if (isChipRow(row)) return true;
         if (page == PAGE_NUMBER) return true;
-        if (page == PAGE_SYMBOL && mode == MODE_NORMAL) return true;
+        // 2026-12-19 CyIME 重构：符号页旧 px 行（125:35:80）已废除，网格走专用分支
         return page == PAGE_LETTER && mode == MODE_NORMAL;
     }
 
@@ -1823,6 +2635,21 @@ public class ChemKeyboardView extends View {
         userWidth = width;
         userScaleH = h;
         recomputeSizes(heightChanged);
+    }
+
+    /**
+     * 当前紧凑比例（compact）下、高度比例 = 1 时的键盘标准高（2026-12-12，键盘调节矩形换算用）。
+     * 临时把 userScaleH 归 1 算一次统一高度再还原，同一帧内完成、不触发绘制与布局，
+     * 服务侧因此不必按 compact 估算另一模式的标准高（平板合并页基准不同，估算会失真）。
+     */
+    public float standardHeightPx() {
+        float saved = userScaleH;
+        userScaleH = 1f;
+        recomputeSizes(false);
+        float h = uniformKeyboardH();
+        userScaleH = saved;
+        recomputeSizes(false);
+        return h;
     }
 
     /** 统一重算所有派生尺寸：fs（水平）/ fsV（垂直）变化后调用。 */
@@ -1933,6 +2760,11 @@ public class ChemKeyboardView extends View {
     private float contentHeight() {
         // 平板合并页自绘（12 上 + 328 键区 + 26 下 = 366，与平板字母页等高）
         if (page == PAGE_TAB_NUM) return 366f * fsTab;
+        // 2026-12-19 符号页重排：4×6 可见网格（连续滚动）+ 底栏（123|tab|En|⌫），无功能行
+        if (page == PAGE_SYMBOL) {
+            return padTopPx() + SYM_SHOWN_ROWS * symStepY()
+                    + 9f * fsV + symBarH() + padBottomPx();
+        }
         float h = padTopPx() + padBottomPx();
         for (int r = 0; r < rowCount(); r++) h += rowH(r) + rowGap(r);
         return h;
@@ -1947,18 +2779,43 @@ public class ChemKeyboardView extends View {
     private float uniformKeyboardH() {
         int saved = page;
         float h = 0f;
-        int[] pages = {PAGE_LETTER, PAGE_SYMBOL, PAGE_NUMBER, PAGE_TOOLBAR, PAGE_TAB_NUM};
+        // 2026-12-19 符号页不计入定高：4×6 网格按统一高度反推行距适配（symStepY），
+        // 若计入会把统一高度顶高（客户明确禁止键盘高度变化）
+        int[] pages = {PAGE_LETTER, PAGE_NUMBER, PAGE_TOOLBAR, PAGE_TAB_NUM};
         for (int p : pages) {
             page = p;
             h = Math.max(h, contentHeight());
         }
         page = saved;
-        return Math.max(h, 240f * fsV);
+        // 2026-12-15 客户要求键盘整体变矮、候选栏下移贴近键帽：
+        // 不再用 240 硬下限撑高，统一高度完全由各页内容高决定（留 160 兜底防极端配置过矮）。
+        return Math.max(h, 160f * fsV);
     }
 
     /** 内容比统一高度矮时的顶部补白（底部芯片行保持设计稿的下内边距）。 */
     private float topExtraPx() {
         return Math.max(0f, uniformH - contentHeight());
+    }
+
+    /**
+     * 排版高度基准（2026-12-15 自动模式高度过渡）：
+     * 与测量高度相差 1px 内视为一致（仅取整误差，沿用测量值保持既有排版）；
+     * 差得多说明窗口重排还没跟上（动画逐帧改高时测量值领先实际高度一帧），
+     * 此时必须按实际已布局高度排版，否则贴底的芯片行会被画到视图外、来回抽动。
+     */
+    private float layoutH() {
+        int h = getHeight();
+        if (h <= 0) return uniformH;
+        return Math.abs(h - uniformH) <= 1f ? uniformH : h;
+    }
+
+    /**
+     * 内容整体垂直偏移：正常状态等于 topExtraPx()（顶部补白），
+     * 动画期间可能为负，表示内容按实际高度贴底、多出的部分从顶部溢出被裁掉。
+     */
+    private float contentOffsetY() {
+        if (page == PAGE_TOOLBAR) return 0f;
+        return layoutH() - contentHeight();
     }
 
     @Override
@@ -1967,6 +2824,41 @@ public class ChemKeyboardView extends View {
         computeContent(w);
         uniformH = uniformKeyboardH();
         setMeasuredDimension(w, (int) uniformH);
+        dbgGeom("onMeasure");   // 临时排查日志（数字页顶部坐标，确认后删除）
+    }
+
+    /**
+     * 临时排查日志（2026-12-19，定位「数字页顶部坐标与普通键盘不一致」，结论确认后整段删除）：
+     * 只在数字页测量时打一行，把决定顶部 y 的全部运行时数值一次列清
+     * （uniformH 由四页内容高取最大，topExtra 再决定数字页顶部补白）。
+     */
+    private static final boolean DEBUG_GEOM = true;
+    private String dbgLast = "";
+
+    private void dbgGeom(String from) {
+        if (!DEBUG_GEOM || page != PAGE_NUMBER) return;
+        int saved = page;
+        page = PAGE_LETTER;
+        float chLetter = contentHeight();
+        page = PAGE_TOOLBAR;
+        float chToolbar = contentHeight();
+        page = PAGE_TAB_NUM;
+        float chTabNum = contentHeight();
+        page = PAGE_NUMBER;
+        float chNumber = contentHeight();
+        float pad = padTopPx(), extra = topExtraPx(), top0 = rowTop(0);
+        page = saved;
+        String sig = "mode=" + mode + " scheme=" + normalScheme + " tablet=" + tablet
+                + " layout=" + layoutMode + " auto=" + chemAutoMode + "/" + autoBarProgress
+                + " d=" + d + " compact=" + compact + " uS=" + userScaleH + " uW=" + userWidth
+                + " fs=" + fs + " fsV=" + fsV + " fsTab=" + fsTab + " keyScale=" + keyScale
+                + " contentW=" + contentW + " w=" + getWidth()
+                + " CH[L=" + chLetter + " N=" + chNumber + " T=" + chToolbar + " B=" + chTabNum + "]"
+                + " uniformH=" + uniformH + " viewH=" + getHeight() + " layoutH=" + layoutH()
+                + " padTop=" + pad + " topExtra=" + extra + " numberRowTop0=" + top0;
+        if (sig.equals(dbgLast)) return;   // 数值未变的重复帧不再打印，避免刷屏
+        dbgLast = sig;
+        android.util.Log.i("JHF_GEOM", from + " " + sig);
     }
 
     /** 在给定起点与可用宽度里，按权重排第 idx 个键（hGap = 键间横向间距）。 */
@@ -1989,10 +2881,32 @@ public class ChemKeyboardView extends View {
         float y = rowTop(row);
         float rh = rowH(row);
 
+        // 2026-12-19 符号页重排：全网格行 6 列等宽 + 横滑切页位移（pager∈[-1,1] 跟手）；
+        // raw 坐标，外层 shiftX 统一补 contentLeft。
+        if (page == PAGE_SYMBOL) {
+            float kw = symKeyW();
+            float c = col;
+            float off = 0f;
+            if (symPager != 0f && r.size() > SYM_COLS) {
+                if (symPager > 0f) {
+                    if (col < SYM_COLS) off = symPager - 1f;
+                    else { c = col - SYM_COLS; off = symPager; }
+                } else {
+                    if (col < SYM_COLS) off = symPager;
+                    else { c = col - SYM_COLS; off = symPager + 1f; }
+                }
+            }
+            float x = padH + c * (kw + 8f * fs) + off * symPageW();
+            return new float[]{x, y, x + kw, y + rh};
+        }
+
         // 普通字母页（177-751）：A 行左右缩进 13 / 14、Z 行 1 / 1 是「行内 padding」，
         // 不是额外的一个间隙——跳过行首行尾占位键后再均分间距，才能与设计稿对齐。
-        if (page == PAGE_LETTER && mode == MODE_NORMAL && normalScheme != SCHEME_T9
-                && !isChipRow(row)) {
+        // 2026-12-19 化学键盘字母页（手动 / 自动）改用同一套字母排版，也走这里；
+        // 化学分离拼接行与功能行不含占位键，不会进入内层，仍走各自原有分支。
+        boolean normalLetterLayout = (mode == MODE_NORMAL && normalScheme != SCHEME_T9)
+                || mode == MODE_CHEM;
+        if (page == PAGE_LETTER && normalLetterLayout && !isChipRow(row)) {
             int n = r.size();
             boolean lead = r.get(0).spacer;
             boolean trail = r.get(n - 1).spacer;
@@ -2125,11 +3039,9 @@ public class ChemKeyboardView extends View {
                 hGap = dynGap(r, left, right);
             }
         } else {
-            boolean sym = page == PAGE_SYMBOL;
-            // 符号页横向间距按 Figma 131-4224：11（402 宽下键宽恰为 80）
-            hGap = sym ? 11f * fs : gap;
-            left = sym ? symGridLeft() : padH;
+            left = padH;
             right = contentW - padH;
+            hGap = gap;
         }
         float avail = Math.max(0f, right - left - (r.size() - 1) * hGap);
         return keyRectIn(r, col, left, avail, y, rh, hGap);
@@ -2151,27 +3063,37 @@ public class ChemKeyboardView extends View {
     }
 
     /**
-     * 分类 tab 的文本行矩形（也是点击命中矩形）。
-     * 卡内固定排布，首项文本 y19（选中块 9px 内边距），
-     * 其余 y70 / 122 / 174，高 25；选中块的 43 高位置见 tabHiRect()。
+     * 符号页底栏命中矩形（2026-12-19 重写为横排底栏）：统一 ROW_TAB 索引
+     * 0=123 键帽、1..n=分类项 i-1、n+1=En 键帽、n+2=⌫ 键帽；全部绝对坐标。
+     * 分类项矩形含横滚偏移，是否落在卡内由 hitKey 裁剪判定。
      */
     private float[] tabRect(int i) {
-        return shiftX(tabRectRaw(i));
+        return tabRectRaw(i);
     }
 
     private float[] tabRectRaw(int i) {
-        float x0 = padH + 10f * fs;
-        float x1 = padH + tabW - 10f * fs;
-        float y = rowTop(0) + (i == 0 ? 19f : i == 1 ? 70f : i == 2 ? 122f : 174f) * fsV;
-        return new float[]{x0, y, x1, y + 25f * fsV};
+        float top = symBarTop(), bot = top + symBarH();
+        int n = board().size();
+        if (i == 0) {
+            float x0 = contentLeft + padH;
+            return new float[]{x0, top, x0 + symW123(), bot};
+        }
+        if (i == n + 1) {
+            float x0 = symTabCardRight() + symBarGap();
+            return new float[]{x0, top, x0 + symWEn(), bot};
+        }
+        if (i == n + 2) {
+            float x0 = symTabCardRight() + symBarGap() + symWEn() + symBarGap();
+            return new float[]{x0, top, x0 + symWDel(), bot};
+        }
+        float x0 = symTabCardLeft() - symTabScrollX + symTabItemX[i - 1];
+        return new float[]{x0, top, x0 + (symTabItemX[i] - symTabItemX[i - 1]), bot};
     }
 
-    /** 分类选中块：43 高（9 + 文本 25 + 9），卡内 y10（其余项上探 9 与文本居中）。 */
+    /** 分类选中块：项矩形四边内缩 3，圆角 tabSelRadius；动画中由调用方在新旧项间插值。 */
     private float[] tabHiRect(int i) {
-        float x0 = contentLeft + padH + 10f * fs;
-        float x1 = contentLeft + padH + tabW - 10f * fs;
-        float y = rowTop(0) + (i == 0 ? 10f : i == 1 ? 61f : i == 2 ? 113f : 165f) * fsV;
-        return new float[]{x0, y, x1, y + 43f * fsV};
+        float[] f = tabRectRaw(i);
+        return new float[]{f[0] + 3f * fs, f[1] + 3f * fsV, f[2] - 3f * fs, f[3] - 3f * fsV};
     }
 
     /** 225_2 九键横向等比系数：设计内容宽 387（402 - 左 8 - 右 7）。 */
@@ -2362,7 +3284,8 @@ public class ChemKeyboardView extends View {
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setTextSize(10f * fsText);
         textPaint.setColor(darkMode ? 0x66FFFFFF : 0x66000000);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmHint;
+        textPaint.getFontMetrics(fm);
         float lineH = 12f * fsV;
         float base = cy - lineH / 2f - (fm.ascent + fm.descent) / 2f;
         float textX = f[0] + 7f * fs;
@@ -2376,21 +3299,38 @@ public class ChemKeyboardView extends View {
         float pillX = f[2] - 9f * fs - pillW;
         float pillY = cy - pillH / 2f;
         rect.set(pillX, pillY, pillX + pillW, pillY + pillH);
-        // 开启 #2E73F3 ／ 关闭色与应用主页开关胶囊统一（浅 #DDDDDD / 深 #6E6E6E）
-        togglePaint.setColor(chemAutoMode ? 0xFF2E73F3 : (darkMode ? 0xFF6E6E6E : 0xFFDDDDDD));
+        // 2026-12-15 客户反馈：该开关未遵循配色方案色板，按 MD3 Switch 语义处理——
+        // 开启态 = 方案主色 accent；关闭态 = 同一主色降透明度（深 30% / 浅 20%），
+        // 保证任何方案（含莫奈）下开关都带该方案色相，而不是中性灰。
+        int offTrack = (accent & 0x00FFFFFF) | (darkMode ? 0x4D000000 : 0x33000000);
+        // 开关过渡动画（2026-12-15）：autoTogglePos 0=关 / 1=开，切换时由 ValueAnimator
+        // 按项目统一 280ms iOS 缓出曲线（0.16/0.84/0.22/1）驱动，轨道色与圆点位置同步插值。
+        float p = advanceAutoToggleAnim();
+        togglePaint.setColor(blendArgb(offTrack, accent, p));
         c.drawRoundRect(rect, pillH / 2f, pillH / 2f, togglePaint);
 
-        // 白色圆点 18×18，距胶囊内边距 2
+        // 圆点 18×18，距胶囊内边距 2：开启态纯白（onPrimary），关闭态中性灰（MD3 outline）
         float dotR = pillH * 18f / 22f / 2f;
         float inset = pillH * 2f / 22f + dotR;
-        float dotCx = chemAutoMode ? pillX + pillW - inset : pillX + inset;
-        togglePaint.setColor(0xFFFFFFFF);
+        float dotLeft = pillX + inset, dotRight = pillX + pillW - inset;
+        float dotCx = dotLeft + (dotRight - dotLeft) * p;
+        togglePaint.setColor(blendArgb(darkMode ? 0xFFB4B8BE : 0xFF5C6169, 0xFFFFFFFF, p));
         c.drawCircle(dotCx, cy, dotR, togglePaint);
+    }
+
+    /** 两色线性插值（含 alpha）：开关轨道 / 圆点的过渡用。 */
+    private static int blendArgb(int from, int to, float t) {
+        float k = Math.max(0f, Math.min(1f, t));
+        int a = (int) (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * k);
+        int r = (int) (Color.red(from) + (Color.red(to) - Color.red(from)) * k);
+        int g = (int) (Color.green(from) + (Color.green(to) - Color.green(from)) * k);
+        int b = (int) (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * k);
+        return Color.argb(a, r, g, b);
     }
 
     /** 绘制反应栏（自动模式，字母页顶部）。 */
     private void drawReactionBar(Canvas c, int w) {
-        float top = 6f * fsV;
+        float top = 6f * fsV + contentOffsetY();
         float barH = 44f * fsV;
         float y = top;
         float cy = y + barH / 2f;
@@ -2418,11 +3358,14 @@ public class ChemKeyboardView extends View {
         float chipPadL = 9f * fs;
         float crossGap = 7f * fs;
         float chipPadR = 11f * fs;
-        int chipBg = darkMode ? 0xFF484848 : 0xFFD7D7D7;
+        int chipBg = surfCache != null
+                ? surfCache[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_SPECIAL]
+                : (darkMode ? 0xFF484848 : 0xFFD7D7D7);
 
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setTextSize(17f * fs);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmChip;
+        textPaint.getFontMetrics(fm);
         float textBase = cy - (fm.ascent + fm.descent) / 2f;
 
         for (int i = 0; i < reactionSlots.size(); i++) {
@@ -2459,7 +3402,8 @@ public class ChemKeyboardView extends View {
         boolean hasComp = comp != null && !comp.isEmpty();
         String show = hasComp ? comp : (autoEnglish ? "输入化学式" : "输入中文名");
         textPaint.setTextSize(17f * fs);
-        Paint.FontMetrics hfm = textPaint.getFontMetrics();
+        final Paint.FontMetrics hfm = fmSlot;
+        textPaint.getFontMetrics(hfm);
         float hb = cy - (hfm.ascent + hfm.descent) / 2f;
         float barW = textPaint.measureText("|");
         float slotW = 20f * fs + barW + 6f * fs + textPaint.measureText(show);
@@ -2494,7 +3438,7 @@ public class ChemKeyboardView extends View {
         // 蓝色加号圆钮（40×40，#2E73F3）：与新输入槽保持固定相对位置，始终在其右侧同步平移
         float addX = slotX + slotW + gapX;
         reactAddBtn.set(addX, cy - addW / 2f, addX + addW, cy + addW / 2f);
-        togglePaint.setColor(0xFF2E73F3);
+        togglePaint.setColor(accent);
         c.drawCircle(reactAddBtn.centerX(), reactAddBtn.centerY(), addW / 2f, togglePaint);
         drawPlus(c, reactAddBtn.centerX(), reactAddBtn.centerY(), 8f * fs, 0xFFFFFFFF);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -2520,12 +3464,29 @@ public class ChemKeyboardView extends View {
     private void drawBalancedBar(Canvas c, int w) {
         float u = uDesign;
         int fg = darkMode ? 0xFFFFFFFF : 0xFF000000;
-        int blockBg = darkMode ? 0xFF484848 : 0xFFD7D7D7;
+        int blockBg = surfCache != null
+                ? surfCache[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_SPECIAL]
+                : (darkMode ? 0xFF484848 : 0xFFD7D7D7);
 
         String eq = balancedDisplay != null ? balancedDisplay : "";
-        int eqAt = eq.indexOf('=');
+        int eqAt = reactionEqualsIndex(eq);
         String left = eqAt >= 0 ? eq.substring(0, eqAt).trim() : eq;
-        String right = eqAt >= 0 ? eq.substring(eqAt + 1).trim() : "";
+        String rightRaw = eqAt >= 0 ? eq.substring(eqAt + 1).trim() : "";
+        // 反应条件是等号上的标注，不属于产物物种：从右侧剥出来，稍后画在等号旁，
+        // 两块灰卡片里只留化学式（(NH4)2CO3 这类产物括号含下标、后面无空格，不会被误剥）。
+        String cond = "";
+        String right = rightRaw;
+        if (rightRaw.startsWith("(")) {
+            int cp = rightRaw.indexOf(')');
+            if (cp > 0) {
+                String inner = rightRaw.substring(1, cp);
+                String rest = rightRaw.substring(cp + 1);
+                if (rest.isEmpty() || rest.startsWith(" ") || hasCjk(inner)) {
+                    cond = inner;
+                    right = rest.trim();
+                }
+            }
+        }
         String ls = spaceCoeffs(left), rs = spaceCoeffs(right);
 
         // 方程式行（2026-11-08）：左对齐，框内左右 12u、框与「=」左右各 12u；
@@ -2533,13 +3494,18 @@ public class ChemKeyboardView extends View {
         float padX = 12f * u;
         float gapEq = 12f * u;
         float eqSize = 28f * u;
+        float condSize = 9f * u;
         float fontSize = 17f * u;
         textPaint.setTextSize(fontSize);
         float lw = textPaint.measureText(ls) + padX * 2f;
         float rw = textPaint.measureText(rs) + padX * 2f;
         textPaint.setTextSize(eqSize);
         float eqW = textPaint.measureText("=");
-        float total = lw + gapEq + eqW + gapEq + rw;
+        textPaint.setTextSize(condSize);
+        float condW = cond.isEmpty() ? 0f : textPaint.measureText(cond);
+        // 等号与条件共用一个中间块，块宽取两者较宽者，保证与两侧卡片的间距一致
+        float midW = Math.max(eqW, condW);
+        float total = lw + gapEq + midW + gapEq + rw;
 
         float startX = 8f * u;
         reactMaxScroll = Math.max(0f, startX + total + 8f * u - w);
@@ -2549,7 +3515,7 @@ public class ChemKeyboardView extends View {
             reactScrollX = clampReactScroll(reactKinetic.pos());
         }
         float sx = startX - reactScrollX;
-        float rowTop = 6f * fsV, rowH = 44f * fsV, rowCy = rowTop + rowH / 2f;
+        float rowTop = 6f * fsV + contentOffsetY(), rowH = 44f * fsV, rowCy = rowTop + rowH / 2f;
 
         // 越界拉伸时内容整体推出边界，裁剪到反应栏内，避免画到键盘其他区域
         c.save();
@@ -2558,27 +3524,65 @@ public class ChemKeyboardView extends View {
         rect.set(sx, rowTop, sx + lw, rowTop + rowH);
         reactChipPaint.setColor(blockBg);
         fillRound(c, rect, 6f * u, reactChipPaint);
-        float rightX = sx + lw + gapEq + eqW + gapEq;
+        float rightX = sx + lw + gapEq + midW + gapEq;
         rect.set(rightX, rowTop, rightX + rw, rowTop + rowH);
         fillRound(c, rect, 6f * u, reactChipPaint);
 
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setColor(fg);
         textPaint.setTextSize(fontSize);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmReactionEq;
+        textPaint.getFontMetrics(fm);
         float textBase = rowCy - (fm.ascent + fm.descent) / 2f;
         c.drawText(ls, sx + padX, textBase, textPaint);
         c.drawText(rs, rightX + padX, textBase, textPaint);
 
-        // 等号：左右与两块保持相同间距
+        // 等号 + 条件：条件小字在上、等号在下，两者垂直居中于中间块，
+        // 与左右卡片保持相同间距；条件长时随反应栏一起横向滚动。
+        float midCx = sx + lw + gapEq + midW / 2f;
         textPaint.setTextAlign(Paint.Align.CENTER);
-        textPaint.setTextSize(eqSize);
-        fm = textPaint.getFontMetrics();
-        c.drawText("=", sx + lw + gapEq + eqW / 2f,
-                rowCy - (fm.ascent + fm.descent) / 2f, textPaint);
+        if (!cond.isEmpty()) {
+            // 条件块（小字）在上、等号块在下，整体垂直居中于 44u 行高内
+            textPaint.setTextSize(condSize);
+            textPaint.getFontMetrics(fm);
+            float condH = fm.descent - fm.ascent;
+            float top = rowCy - (condH + eqSize) / 2f;
+            c.drawText(cond, midCx, top - fm.ascent, textPaint);
+            textPaint.setTextSize(eqSize);
+            textPaint.getFontMetrics(fm);
+            c.drawText("=", midCx, top + condH - fm.ascent, textPaint);
+        } else {
+            textPaint.setTextSize(eqSize);
+            textPaint.getFontMetrics(fm);
+            c.drawText("=", midCx, rowCy - (fm.ascent + fm.descent) / 2f, textPaint);
+        }
         // 键帽文字按 CENTER 绘制：配平态绘制完必须复位，否则后续所有键帽右移
         textPaint.setTextAlign(Paint.Align.CENTER);
         c.restore();
+    }
+
+    /**
+     * 定位「反应等号」：只认带空格的 ` = ` 与 ` =(`（条件紧贴等号）两种形态，
+     * 避免把有机结构简式里的双键（CH2=CH2）当成方程式分隔符。
+     */
+    private static int reactionEqualsIndex(String s) {
+        for (int i = 1; i < s.length(); i++) {
+            if (s.charAt(i) != '=') continue;
+            boolean spacedBefore = Character.isWhitespace(s.charAt(i - 1));
+            boolean spacedAfter = i + 1 < s.length()
+                    && (Character.isWhitespace(s.charAt(i + 1)) || s.charAt(i + 1) == '(');
+            if (spacedBefore && spacedAfter) return i;
+        }
+        return s.indexOf('=');
+    }
+
+    /** 是否含中文：条件括号里出现中文即可判定为反应条件，而非产物化学式。 */
+    private static boolean hasCjk(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch >= '\u4e00' && ch <= '\u9fff') return true;
+        }
+        return false;
     }
 
     /** 系数与化学式之间补空格（2Na → 2 Na），只处理 ASCII 数字，避免误伤下标。 */
@@ -2590,7 +3594,7 @@ public class ChemKeyboardView extends View {
     /** 反应栏是否包含该点的纵坐标（自动模式字母页）。 */
     private boolean inReactionBar(float ty) {
         if (page != PAGE_LETTER || mode != MODE_CHEM || !chemAutoMode) return false;
-        float top = 6f * fsV;
+        float top = 6f * fsV + contentOffsetY();
         float barH = 44f * fsV;
         return ty >= top - 4f * fsV && ty <= top + barH + 4f * fsV;
     }
@@ -2613,7 +3617,7 @@ public class ChemKeyboardView extends View {
 
     /** 只重绘反应栏区域：横向滑动时不必整键盘重绘，避免掉帧带来的抽搐感。 */
     private void invalidateReactionBar() {
-        float bottom = 6f * fsV + 44f * fsV + 4f * fsV;
+        float bottom = contentOffsetY() + 6f * fsV + 44f * fsV + 4f * fsV;
         invalidate(0, 0, getWidth(), (int) Math.ceil(bottom));
     }
 
@@ -2629,6 +3633,8 @@ public class ChemKeyboardView extends View {
         removeCallbacks(reactFrame);
         reactFramePosted = false;
         reactKinetic.stop();
+        if (autoBarAnimator != null) autoBarAnimator.cancel();
+        autoToggleAnimStart = 0L;
         super.onDetachedFromWindow();
     }
 
@@ -2686,23 +3692,72 @@ public class ChemKeyboardView extends View {
 
     @Override
     protected void onDraw(Canvas c) {
+        try {
+            drawKeyboard(c);
+        } catch (Throwable t) {
+            // 绘制异常冒到主线程会终止整个应用进程；这里画底色兜底，键盘仍能继续响应触摸
+            android.util.Log.e(TAG, "onDraw 失败，降级为纯底色", t);
+            c.drawColor(getKeyboardBg());
+        }
+    }
+
+    /** 原 onDraw 方法体（异常边界见 onDraw，2026-12-14）。 */
+    private void drawKeyboard(Canvas c) {
         super.onDraw(c);
+        advanceSymAnims();   // 符号页四路动画帧推进（未结束自动续帧）
         int w = getWidth();
         if (page == PAGE_TAB_NUM) {
             drawTabNum(c, w);
             return;
         }
-        if (page == PAGE_LETTER && mode == MODE_CHEM && chemAutoMode) drawReactionBar(c, w);
-        if (page == PAGE_SYMBOL) drawCategoryTabs(c);
-        if (page == PAGE_NUMBER) drawOpsCard(c);
+        if (page == PAGE_LETTER && mode == MODE_CHEM && autoBarProgress > 0f) {
+            if (autoBarProgress >= 1f) {
+                drawReactionBar(c, w);
+            } else {
+                // 过渡中：按淡入进度整体调透明度（saveLayer 区域即反应栏可见范围）
+                float oy = contentOffsetY();
+                int layer = c.saveLayerAlpha(0f, oy, w, oy + reactionBarH(),
+                        (int) (255 * autoBarProgress));
+                drawReactionBar(c, w);
+                c.restoreToCount(layer);
+            }
+        }
+        if (page == PAGE_SYMBOL) {
+            drawCategoryTabs(c);
+            // 空态：当前分类无符号（如首次使用的「最近」）时网格区中央提示
+            if (symSyms(symbolCat).isEmpty()) {
+                textPaint.setTextSize(14 * fsText);
+                textPaint.setColor(darkMode ? 0x80FFFFFF : 0x66000000);
+                final Paint.FontMetrics fmEmpty = fmTab;
+                textPaint.getFontMetrics(fmEmpty);
+                c.drawText(symbolCat == SymbolCategories.RECENT_INDEX
+                                ? "暂无最近使用" : "该分类暂无符号",
+                        contentLeft + contentW / 2f,
+                        (symGridTop() + symBarTop()) / 2f
+                                - (fmEmpty.ascent + fmEmpty.descent) / 2f, textPaint);
+                textPaint.setColor(labelColor);
+            }
+        }
+        if (page == PAGE_NUMBER) {
+            dbgGeom("draw");   // 临时排查日志（数字页顶部坐标，确认后删除）
+            drawOpsCard(c);
+        }
         if (page == PAGE_TOOLBAR) drawToolbarCards(c);
         if (page == PAGE_LETTER && isT9()) drawT9Rail(c);
         int rows = rowCount();
-        // 键下描边（2026-11-09 新配色）：浅色 字符键 黑 20% / 操作键 黑 40%；深色统一纯黑
-        letterShadow.setColor(darkMode ? 0xFF000000 : 0x33000000);
+        // 键下描边：2026-12-13 客户要求深浅色都删除键帽阴影（全透明）。
+        letterShadow.setColor(0x00000000);
         // 键影偏移 1px（设计稿 0 1px 0）
         float shadowDy = 1f * d;
         for (int r = 0; r < rows; r++) {
+            // 符号页网格行裁剪在可见窗内：滚动时符号不得溢进功能行 / 底栏
+            boolean symClip = page == PAGE_SYMBOL;
+            int symSave = symClip ? c.save() : 0;
+            if (symClip) {
+                c.clipRect(contentLeft + padH, symGridTop(),
+                        contentLeft + contentW - padH,
+                        symGridTop() + SYM_SHOWN_ROWS * symStepY());
+            }
             List<Key> keys = rowKeys(r);
             for (int i = 0; i < keys.size(); i++) {
                 Key key = keys.get(i);
@@ -2714,11 +3769,13 @@ public class ChemKeyboardView extends View {
                         || isExtraPressed(r, i);
                 if (key.style != STYLE_PLAIN) {
                     // 「发生反应」键（2026-11-08）：浅色 #D5E3FF / 深色 #183B7A 键帽，
-                    // 字色与下描边统一 #2E73F3；其余浅灰键保持 深色 #CACACA 黑字 / 浅色 #949494 白字
+                    // 字色统一 #2E73F3；其余浅灰键保持 深色 #CACACA 黑字 / 浅色 #949494 白字
                     if (key.style == STYLE_LIGHT) {
                         if (key.action == ACT_REACT) {
-                            bgLight.setColor(darkMode ? 0xFF183B7A : 0xFFD5E3FF);
-                            reactShadow.setColor(0xFF2E73F3);
+                            // 发生反应键帽（2026-12-15）：键帽 / 字色由配色中枢按同源
+                            // MD3 scheme 给（键帽 primaryContainer、字色 primary），
+                            // 无色方案=定稿浅蓝/深蓝；不再从莫奈强调色二次派生。
+                            bgLight.setColor(reactCapC);
                         } else {
                             bgLight.setColor(darkMode ? 0xFFCACACA : 0xFF949494);
                         }
@@ -2729,14 +3786,17 @@ public class ChemKeyboardView extends View {
                     Paint bg = key.style == STYLE_ACCENT ? bgAccent
                             : key.style == STYLE_LIGHT ? bgLight
                             : opKey ? bgSpecial : bgNormal;
-                    // 键底影：字符键 黑 20%、操作键 黑 40%、回车 #003376 / #00142F
+                    // 键底影（2026-12-13 客户要求已全部删除，保留画笔结构备回滚）：
+                    // 2026-12-15 客户要求：强调色键（手动回车 / 自动模式「发送」）也不画下缘，
+                    // 与其他键帽统一为无阴影。
                     if (!pressed) {
-                        rect2.set(f[0], f[1] + shadowDy, f[2], f[3] + shadowDy);
-                        fillRound(c, rect2, radius,
-                                key.style == STYLE_ACCENT ? shadowAccent
-                                        : (key.style == STYLE_LIGHT)
-                                                ? (key.action == ACT_REACT ? reactShadow : shadowPaint)
-                                        : (opKey ? shadowPaint : letterShadow));
+                        Paint shP = key.style == STYLE_ACCENT
+                                ? null
+                                : (key.style == STYLE_LIGHT || opKey ? shadowPaint : letterShadow);
+                        if (shP != null) {
+                            rect2.set(f[0], f[1] + shadowDy, f[2], f[3] + shadowDy);
+                            fillRound(c, rect2, radius, shP);
+                        }
                     }
                     fillRound(c, rect, radius, pressed ? bgPressed : bg);
                 }
@@ -2764,43 +3824,64 @@ public class ChemKeyboardView extends View {
                 if (stateOn) tc = accent;
                 if (key.style == STYLE_ACCENT) tc = Color.WHITE;
                 if (key.style == STYLE_LIGHT) {
-                    // 「发生反应」键字色固定 #2E73F3（深浅色同值）
-                    tc = key.action == ACT_REACT ? 0xFF2E73F3
+                    // 「发生反应」键字色（2026-12-15）：跟键帽同源，取配色中枢给的 primary；
+                    // 无色方案仍是定稿 #2E73F3。其余浅灰键保持深色黑字 / 浅色白字。
+                    tc = key.action == ACT_REACT ? reactLabelC
                             : (darkMode ? 0xFF000000 : 0xFFFFFFFF);
                 }
                 textPaint.setColor(tc);
-                Paint.FontMetrics fm = textPaint.getFontMetrics();
+                final Paint.FontMetrics fm = fmKeyLetter;
+                textPaint.getFontMetrics(fm);
+                // 2026-12-16 「，/。」键随输入模式切换字形：中文（pinyinMode）显示全角「，/。」，
+                // 英文显示半角「,/.」。键帽 label 是构建期写死的全角字符，绘制层必须按当前
+                // pinyinMode 取实际显示字形（与 JhfImeService.punctToHalfWidth 的输出保持一致，
+                // 否则英文模式会出现「键上写全角、上屏是半角」的不一致）。
+                final String stackMain = stackKeyLabel(key);
+                final String stackSub = stackKeyChem(key);
+                // 2026-12-16 「，/。」键双行堆叠（stackChem）：先按两行**墨迹**算出各自位置，
+                // 主标签绘制中心随之偏移、句号画在其正下方，两行整体在键内垂直居中。
+                // 句号字号 13sp（主标签 18sp 的 0.72，与「副行比主行小一号」的常规排版一致），
+                // 行间留 2.5dp；平板按 fsTab 等比放大。
+                float[] stackPunct = null;
+                if (key.stackChem && stackSub != null && !stackSub.isEmpty()
+                        && stackMain != null && !stackMain.isEmpty()) {
+                    chemPaint.setTextSize(tabletLetter() ? 13 * fsTab : 13 * fsText);
+                    stackPunct = stackPunctLayout(stackMain, stackSub, cy,
+                            tabletLetter() ? 3 * fsTab : 2.5f * fsV);
+                }
 
                 if (key.switchToggle) {
                     // 自动模式开关（267_316）：左侧「自动/模式」两行小字 + 右侧蓝色胶囊
                     drawAutoToggle(c, f);
                 } else if (key.action == ACT_BACK) {
-                    // 删除键：客户 2026-10-25 提供的 SVG，按主题文字色着色（九键 16×14，其余 20×13）
+                    // 删除键（2026-12-19）：morphicons 的 Lucide delete 线条图标（24×24 viewBox，
+                    // 墨迹约 22.3×16 / 24，自带留白），按主题文字色着色；bounds 取正方形让墨迹
+                    // 与旧 ic_backspace 观感一致：九键 17、其余 21.5、平板 28×fsTab。
                     boolean t9 = page == PAGE_LETTER && isT9();
                     if (tabletLetter()) {
-                        // 平板 1210 画板：删除图标约 26×16（保持 ic_backspace 21×13 同比）
-                        drawBitmapIcon(c, backspaceIcon, cx, cy, 26 * fsTab, 16 * fsTab, tc);
-                    } else {
                         drawBitmapIcon(c, backspaceIcon, cx, cy,
-                                (t9 ? 16 : 20) * d, (t9 ? 14 : 13) * d, tc);
-                    }
-                } else if (key.action == ACT_ENTER || key.action == ACT_SEND_EQ) {
-                    if (key.label != null && key.label.startsWith("发送")) {
-                        // 发送键（手动模式 ACT_ENTER / 自动模式 ACT_SEND_EQ）：
-                        // 2026-11-08 客户要求改为 24×17 回车图标，不再绘制「发送」文字；
-                        // label 仍保留「发送」作为语义标识。
-                        drawBitmapIcon(c, enterSendIcon, cx, cy, 24 * d, 17 * d, Color.WHITE);
+                                28 * fsTab, 28 * fsTab, tc);
                     } else {
-                        // 回车键：强调色键上用白色（九键 26×17，其余 24×17；平板 32×26）
-                        boolean t9 = page == PAGE_LETTER && isT9();
-                        if (tabletLetter()) {
-                            // 平板 1210 画板：回车图标约 30×21（保持 ic_enter 24×17 同比）
-                            drawBitmapIcon(c, enterIcon, cx, cy, 30 * fsTab, 21 * fsTab, Color.WHITE);
-                        } else {
-                            drawBitmapIcon(c, enterIcon, cx, cy,
-                                    (t9 ? 26 : 24) * d, 17 * d, Color.WHITE);
-                        }
+                        float bs = (t9 ? 17 : 21.5f) * d;
+                        drawBitmapIcon(c, backspaceIcon, cx, cy, bs, bs, tc);
                     }
+                } else if (key.action == ACT_SHIFT) {
+                    // 大写键（2026-12-19）：morphicons 向上箭头线条图标（16×16 viewBox），
+                    // 未触发画 ic_key_shift_up，触发后换 ic_key_shift_locked（小箭头 + 底线）；
+                    // 颜色沿用 tc——大写开启时已由上方 stateOn 置为 accent 高亮。
+                    float ss = tabletLetter() ? 26 * fsTab : 22 * d;
+                    drawBitmapIcon(c, shiftOn ? shiftLockedIcon : shiftIcon, cx, cy, ss, ss, tc);
+                } else if (key.action == ACT_ENTER || key.action == ACT_SEND_EQ) {
+                    // 2026-12-15 客户要求：所有键盘、任何模式的回车键一律弃用线条图标，
+                    // 改为自适应文字（发送 / 搜索 / 换行 / 确认 / 前往 / 完成…）。
+                    // 文字来自 JhfImeService 按输入框 imeOptions 下发的 enterLabel，
+                    // 未声明时为「换行」；自动模式的「发送」键同样走自适应。
+                    textPaint.setTextAlign(Paint.Align.CENTER);
+                    textPaint.setTextSize((tabletLetter() ? 24
+                            : (key.textSize > 0 ? key.textSize : 18))
+                            * (tabletLetter() ? fsTab : fsText));
+                    textPaint.getFontMetrics(fm);
+                    c.drawText(enterLabel, cx, cy - (fm.ascent + fm.descent) / 2f, textPaint);
                 } else if (key.action == ACT_HIDE) {
                     // 九键右上角「收起键盘」图标（225_2：19×13）
                     drawBitmapIcon(c, t9HideIcon, cx, cy, 19 * d, 13 * d, tc);
@@ -2816,7 +3897,7 @@ public class ChemKeyboardView extends View {
                     textPaint.setTextAlign(Paint.Align.LEFT);
                     textPaint.setTextSize((tabletLetter() ? 24
                             : (key.textSize > 0 ? key.textSize : 18)) * (tabletLetter() ? fsTab : fsText));
-                    fm = textPaint.getFontMetrics();
+                    textPaint.getFontMetrics(fm);
                     float base = cy - (fm.ascent + fm.descent) / 2;
                     float w0 = textPaint.measureText(a);
                     float wBar = textPaint.measureText(bar);
@@ -2831,20 +3912,33 @@ public class ChemKeyboardView extends View {
                     textPaint.setColor(atPinyin ? offColor : labelColor);
                     c.drawText(b, x0 + w0 + wBar, base, textPaint);
                     textPaint.setTextAlign(Paint.Align.CENTER);
+                } else if (key.stackChem) {
+                    // 2026-12-16 stackChem 键的主标签按两行堆叠后的位置绘制（否则句号会挤到键底）。
+                    // 主标签同样按 pinyinMode 取半角 / 全角字形，与 stackPunctLayout 用的保持一致。
+                    String sm = stackMain;
+                    if (sm != null && !sm.isEmpty()) {
+                        float base = (stackPunct != null ? stackPunct[0] : cy)
+                                - (fm.ascent + fm.descent) / 2;
+                        textPaint.setTextAlign(Paint.Align.LEFT);
+                        c.drawText(sm, cx - punctInkCx(textPaint, sm), base, textPaint);
+                        textPaint.setTextAlign(Paint.Align.CENTER);
+                    }
                 } else {
                     drawKeyLabel(c, key, cx, cy, fm);
                 }
 
                 if (key.stackChem) {
                     // 「，/。」键：句号与逗号同一纵轴、居其下方（设计稿 52218da0 底部功能行）
-                    if (key.chem != null && !key.chem.isEmpty()) {
-                        chemPaint.setTextSize((tabletLetter() ? 20 * fsTab : 10 * fsText));
+                    if (stackSub != null && !stackSub.isEmpty() && stackPunct != null) {
+                        // 句号与主字同色（chemPaint 常态是主题色，那是给化学符号角标用的）
+                        int chemColor = chemPaint.getColor();
+                        chemPaint.setColor(tc);
                         chemPaint.setTextAlign(Paint.Align.LEFT);
-                        Paint.FontMetrics cfm = chemPaint.getFontMetrics();
-                        c.drawText(key.chem, cx - punctInkCx(chemPaint, key.chem),
-                                cy + (tabletLetter() ? 11 * fsTab : 9 * fsV)
-                                        - (cfm.ascent + cfm.descent) / 2, chemPaint);
+                        final float subBaseline = stackPunct[1];
+                        c.drawText(stackSub, cx - punctInkCx(chemPaint, stackSub), subBaseline,
+                                chemPaint);
                         chemPaint.setTextAlign(Paint.Align.RIGHT);
+                        chemPaint.setColor(chemColor);
                     }
                 } else if (normalLetterKey) {
                     // 普通键盘（177-751）：右上角只有一个小字（数字/符号），无右下角标
@@ -2868,6 +3962,7 @@ public class ChemKeyboardView extends View {
                     }
                 }
             }
+            if (symClip) c.restoreToCount(symSave);
         }
         drawModePopup(c);
         drawSwipeBubble(c, w);
@@ -2902,7 +3997,8 @@ public class ChemKeyboardView extends View {
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTextSize(17 * fsText);
         textPaint.setColor(labelColor);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmT9Rail;
+        textPaint.getFontMetrics(fm);
         for (int i = 0; i < 4; i++) {
             float[] it = t9RailItemRect(i);
             if (pressedRow == ROW_RAIL && pressedCol == i) {
@@ -2917,7 +4013,7 @@ public class ChemKeyboardView extends View {
 
     /** 数字页左侧运算符白卡（75×219，圆角 10、影 #00000026，6 项 25 高、间隔 10）。 */
     private void drawOpsCard(Canvas c) {
-        float x = contentLeft + padH, y = rowTop(0), w = 75 * fs, h = 219 * fsV;
+        float x = contentLeft + padH, y = rowTop(0), w = 75 * fs, h = tabContentH();
         rect.set(x, y, x + w, y + h);
         rect2.set(rect.left, rect.top + 1f * d,
                 rect.right, rect.bottom + 1f * d);
@@ -2927,9 +4023,12 @@ public class ChemKeyboardView extends View {
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTextSize(17 * fsText);
         textPaint.setColor(labelColor);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmNumOps;
+        textPaint.getFontMetrics(fm);
+        // 六项按卡高均分槽位（2026-12-19：卡高随内容行，不再固定 35 间距）
+        float slot = h / NUMBER_OPS.length;
         for (int i = 0; i < NUMBER_OPS.length; i++) {
-            float top = y + (6 + i * 35) * fsV;
+            float top = y + i * slot + (slot - 25 * fsV) / 2f;
             if (pressedRow == ROW_OPS && pressedCol == i) {
                 rect.set(x + 6 * fs, top, x + w - 6 * fs, top + 25 * fsV);
                 fillRound(c, rect, 6 * fs, bgPressed);
@@ -2940,61 +4039,60 @@ public class ChemKeyboardView extends View {
     }
 
     /**
-     * 工具栏页六张 90×102 白卡（2026-11-04，216-726 一比一，三列两行）：
-     * 应用设置 / 深色模式 / 键盘调节 / 键盘模式 / 悬浮键盘 / 剪切板，图标在上、12sp 说明文字在下。
-     * 卡片横坐标按 402 设计宽等比缩放（先原分辨率，再自适应）。
+     * 工具栏页六张白卡（2026-12-17，216-726 重排）：四列两行正方形、圆角 14、无底影。
+     * 第一行 应用设置 / 深色模式 / 键盘调节 / 剪切板，第二行 键盘模式 / 悬浮键盘（左对齐）；
+     * 卡片图标在上（22×22）、12sp 灰字在下。返回 / 收起沿用候选栏顶栏，不在键盘内重复绘制。
      */
     private void drawToolbarCards(Canvas c) {
-        // 2026-11-09 换客户新图标：6 个图标统一 24×24 viewport，按 20×20 同比绘制；
-        // textGap 按 padTop + ih + textGap 与原节奏配平，保证文字纵坐标不变。
-        int[] iw = {20, 20, 20, 20, 20, 20};
-        int[] ih = {20, 20, 20, 20, 20, 20};
-        int[] padTop = {31, 31, 32, 32, 32, 30};
-        int[] textGap = {9, 9, 8, 6, 6, 8};
         String[] labels = {"应用设置", darkMode ? "浅色模式" : "深色模式", "键盘调节",
-                "键盘模式", "悬浮键盘", "剪切板"};
+                "剪切板", "键盘模式", "悬浮键盘"};
         Drawable[] icons = {tbIconSettings, darkMode ? tbIconSun : tbIconMode, tbIconAdjust,
-                tbIconKeyboard, tbIconFloat, tbIconClipboard};
+                tbIconClipboard, tbIconKeyboard, tbIconFloat};
         int fg = darkMode ? 0x80FFFFFF : 0x80000000;
-        // 卡片下描边（2026-11-09 新配色）：浅 黑 20% / 深 纯黑，偏移 1px
-        letterShadow.setColor(darkMode ? 0xFF000000 : 0x33000000);
-        float shadowDy = 1f * d;
+        float rad = 14f * fs;
         textPaint.setTextSize(12 * fsText);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmToolbar;
+        textPaint.getFontMetrics(fm);
         for (int i = 0; i < 6; i++) {
             float[] f = toolbarCardRect(i);
+            float side = f[3] - f[1];
             rect.set(f[0], f[1], f[2], f[3]);
-            rect2.set(rect.left, rect.top + shadowDy, rect.right, rect.bottom + shadowDy);
-            fillRound(c, rect2, 10 * fs, letterShadow);
-            fillRound(c, rect, 10 * fs,
+            fillRound(c, rect, rad,
                     (pressedRow == ROW_CARD && pressedCol == i) ? bgPressed : bgNormal);
 
-            float iconCy = f[1] + (padTop[i] * fsV) + ih[i] * fsV / 2f;
-            drawBitmapIcon(c, icons[i], (f[0] + f[2]) / 2f, iconCy,
-                    iw[i] * fsV, ih[i] * fsV, fg);
+            drawBitmapIcon(c, icons[i], (f[0] + f[2]) / 2f, f[1] + side * 0.385f,
+                    22f * d, 22f * d, fg);
 
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setColor(fg);
-            float textCy = f[1] + (padTop[i] + ih[i] + textGap[i]) * fsV + 6 * fsV;
             c.drawText(labels[i], (f[0] + f[2]) / 2f,
-                    textCy - (fm.ascent + fm.descent) / 2f, textPaint);
+                    f[1] + side * 0.72f - (fm.ascent + fm.descent) / 2f, textPaint);
         }
     }
 
     /**
-     * 工具栏卡片矩形（216-726：402 宽时 90×102，列 x60 / 157 / 254（间距 7），
-     * 行 y15 / y125（间距 8）；i%3 = 列、i/3 = 行）。
-     * 窄屏按 402 设计宽等比横向缩放并居中，纵向尺寸恒为设计值，避免高度抖动。
+     * 工具栏卡片边长（正方形，216-726 重排）：整块左侧对齐候选栏「返回」胶囊左缘
+     * （candBar padding-left 8dp）、右侧对齐「收起键盘」圆钮右缘（padding-right 7dp），
+     * 四列之间列距 10dp；大屏按 89dp 封顶（≈402 设计宽实测边长）并水平居中。
      */
+    private float toolbarCardSide() {
+        if (contentW <= 0f) return 86f * d;   // 未测量时按 402 设计宽基准兜底
+        float gapX = 10f * d;
+        float side = (contentW - 8f * d - 7f * d - 3f * gapX) / 4f;
+        return Math.min(side, 89f * d);
+    }
+
+    /** 工具栏卡片矩形：i<4 第 1 行、i>=4 第 2 行左对齐两列；行距 = 列距 = 10dp。 */
     private float[] toolbarCardRect(int i) {
-        float sx = contentW > 0 ? contentW / (402f * fs) : 1f;
-        float cardW = 90f * fs * sx;
-        float gapX = 7f * fs * sx;
-        float block = cardW * 3 + gapX * 2;
-        float x0 = contentLeft + (contentW - block) / 2f;
-        float x = x0 + (i % 3) * (cardW + gapX);
-        float y = rowTop(0) + (i / 3) * (102f + 8f) * fsV;
-        return new float[]{x, y, x + cardW, y + 102f * fsV};
+        float side = toolbarCardSide();
+        float gapX = 10f * d;
+        float blockW = side * 4f + gapX * 3f;
+        float slack = contentW - blockW - 15f * d;   // 与候选栏 8/7dp 边距相比多出的余量
+        float x0 = slack <= 0f ? contentLeft + 8f * d
+                : contentLeft + (contentW - blockW) / 2f;   // 封顶后整块居中
+        float x = x0 + (i % 4) * (side + gapX);
+        float y = rowTop(0) + (i < 4 ? 0 : 1) * (side + gapX);
+        return new float[]{x, y, x + side, y + side};
     }
 
     /**
@@ -3009,7 +4107,7 @@ public class ChemKeyboardView extends View {
         int action;      // 0 = 直接上屏 label
         int style;       // STYLE_NORMAL / STYLE_SPECIAL / STYLE_ACCENT
         int catIdx = -1; // ≥0 表示分类项（点它只切分类，不上屏）
-        int glyph;       // 1 = 删除图标、2 = 回车图标
+        int glyph;       // 1 = 删除图标（回车键一律用自适应文字，不再有图标态）
     }
 
     private List<TabCell> tabNumCells() {
@@ -3115,7 +4213,9 @@ public class ChemKeyboardView extends View {
         enter.l = delX; enter.t = bottom - kh; enter.r = delX + delW; enter.b = bottom;
         enter.action = ACT_ENTER;
         enter.style = STYLE_ACCENT;
-        enter.glyph = 2;
+        // 2026-12-13 客户要求：删除回车图标，一律显示汉字功能标签（默认「换行」）
+        enter.glyph = 0;
+        enter.label = enterLabel;
         out.add(enter);
         return out;
     }
@@ -3150,7 +4250,8 @@ public class ChemKeyboardView extends View {
             textPaint.setTextSize(24 * fsTab);
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setColor(i == tabCat && darkMode ? Color.WHITE : fg);
-            Paint.FontMetrics cfm = textPaint.getFontMetrics();
+            final Paint.FontMetrics cfm = fmSymCat;
+            textPaint.getFontMetrics(cfm);
             String name = NORMAL_SYM_CAT_NAMES[Math.min(i, NORMAL_SYM_CAT_NAMES.length - 1)];
             c.drawText(name, (catCard.l + catCard.r) / 2f,
                     cy - (cfm.ascent + cfm.descent) / 2f, textPaint);
@@ -3165,7 +4266,8 @@ public class ChemKeyboardView extends View {
                 rect.set(cell.l, cell.t, cell.r, cell.b);
                 boolean op = cell.style == STYLE_SPECIAL;
                 Paint bg = cell.style == STYLE_ACCENT ? bgAccent : op ? bgSpecial : bgNormal;
-                if (!pressed) {
+                if (!pressed && !(cell.style == STYLE_ACCENT && cell.action == ACT_ENTER)) {
+                    // 2026-12-13 客户要求：符号/数字页回车键同样去下缘阴影
                     rect2.set(rect.left, rect.top + 1f * d, rect.right, rect.bottom + 1f * d);
                     fillRound(c, rect2, keyRadius, cell.style == STYLE_ACCENT ? shadowAccent : letterShadow);
                 }
@@ -3173,17 +4275,14 @@ public class ChemKeyboardView extends View {
             }
             float cx = (cell.l + cell.r) / 2f, cy = (cell.t + cell.b) / 2f;
             if (cell.glyph == 1) {
-                drawBitmapIcon(c, backspaceIcon, cx, cy, 26 * fsTab, 16 * fsTab, fg);
-                continue;
-            }
-            if (cell.glyph == 2) {
-                drawBitmapIcon(c, enterIcon, cx, cy, 30 * fsTab, 21 * fsTab, Color.WHITE);
+                drawBitmapIcon(c, backspaceIcon, cx, cy, 28 * fsTab, 28 * fsTab, fg);
                 continue;
             }
             textPaint.setTextSize(24 * fsTab);
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setColor(cell.style == STYLE_ACCENT ? Color.WHITE : fg);
-            Paint.FontMetrics fm = textPaint.getFontMetrics();
+            final Paint.FontMetrics fm = fmSymCell;
+            textPaint.getFontMetrics(fm);
             c.drawText(cell.label, cx, cy - (fm.ascent + fm.descent) / 2f, textPaint);
         }
         textPaint.setTextAlign(Paint.Align.LEFT);
@@ -3227,21 +4326,38 @@ public class ChemKeyboardView extends View {
         else if (cell.label != null && !cell.label.isEmpty()) listener.onChar(cell.label);
     }
 
-    /** 模式浮层：底部芯片①上方 170 宽，逐行列出当前可选项，当前项蓝字 + ✓。 */
+    /** 模式浮层：默认在底部芯片①上方，工具栏页则在「键盘模式」卡片上方，底部居中对齐其顶边。 */
     private void drawModePopup(Canvas c) {
-        if (!modePopupOpen) return;
+        if (!modePopupOpen && !modePopupClosing) return;
         computeModePopupBox();
+        float p = advanceModePopupAnim();
+        if (p <= 0f) return;
+        // 显隐动画：以气泡底部中心为轴由 0.92 放大到 1，透明度同进度（Miuix 减速曲线）
+        int layer = c.saveLayerAlpha(
+                modePopupBox.left - 8 * fs, modePopupBox.top - 8 * fs,
+                modePopupBox.right + 8 * fs, modePopupBox.bottom + 8 * fs,
+                (int) (255 * p));
+        float cx = modePopupBox.centerX(), by = modePopupBox.bottom;
+        float s = 0.92f + 0.08f * p;
+        c.save();
+        c.translate(cx, by);
+        c.scale(s, s);
+        c.translate(-cx, -by);
         rect.set(modePopupBox);
         rect2.set(rect.left, rect.top + 1f * d,
                 rect.right, rect.bottom + 1f * d);
         fillRound(c, rect2, 10 * fs, shadowPaint);
-        pillPaint.setColor(darkMode ? 0xFF484848 : 0xFFFFFFFF);
+        // 「切换输入法」灰底胶囊：候选栏浮起圆底（配色方案 chip 档，无色 = 定稿结构不变）
+        pillPaint.setColor(surfCache != null
+                ? surfCache[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_CHIP]
+                : (darkMode ? 0xFF3A3A3A : 0xFFD9D9D9));
         fillRound(c, rect, 10 * fs, pillPaint);
 
         int current = getInputMode();
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setTextSize(15 * fsText);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmModePopup;
+        textPaint.getFontMetrics(fm);
         for (int i = 0; i < MODE_NAMES.length; i++) {
             float top = modePopupBox.top + (1.5f + i * 34) * fsV;
             if (modePopupPressed == i) {
@@ -3261,13 +4377,29 @@ public class ChemKeyboardView extends View {
             }
         }
         textPaint.setTextAlign(Paint.Align.CENTER);
+        c.restore();              // 撤销缩放
+        c.restoreToCount(layer);  // 撤销透明图层
     }
 
+    /**
+     * 计算浮层矩形（2026-12-15）：底部居中对齐锚点按钮的顶边——水平中心取按钮中心，
+     * 底边在按钮顶边上方 6dp；左右钳制在键盘内，空间不足时贴边。
+     */
     private void computeModePopupBox() {
-        float[] f = keyRect(rowCount() - 1, 0, getWidth());
         float w = 170 * fs, h = (1.5f * 2 + 34f * MODE_NAMES.length) * fsV;
-        float x = f[0];
-        float y = Math.max(0f, f[1] - 6 * fsV - h);
+        float anchorCx, anchorTop;
+        if (modePopupAnchor.isEmpty()) {
+            float[] f = keyRect(rowCount() - 1, 0, getWidth());
+            anchorCx = (f[0] + f[2]) / 2f;
+            anchorTop = f[1];
+        } else {
+            anchorCx = modePopupAnchor.centerX();
+            anchorTop = modePopupAnchor.top;
+        }
+        float x = anchorCx - w / 2f;
+        // 只按键盘左右边界钳制：用 padH 会在靠左的触发按钮上把气泡推开，看起来就没居中
+        x = Math.max(0f, Math.min(x, Math.max(0f, getWidth() - w)));
+        float y = Math.max(0f, anchorTop - 6 * fsV - h);
         modePopupBox.set(x, y, x + w, y + h);
     }
 
@@ -3279,6 +4411,33 @@ public class ChemKeyboardView extends View {
     }
 
     // ---------------- 文字与图标绘制 ----------------
+
+    /**
+     * 2026-12-16 「，/。」键的主字形（逗号）：中文（pinyinMode）用全角「，」，英文用半角「,」。
+     * 键帽 label 是构建期写死的全角字符，绘制层按当前输入模式取实际显示字形，
+     * 与 JhfImeService.punctToHalfWidth 的输出一致，避免「键上全角、上屏半角」。
+     */
+    private String stackKeyLabel(Key key) {
+        if (key.label == null) return null;
+        if (!pinyinMode && key.label.length() == 1) {
+            char c = key.label.charAt(0);
+            if (c == '，') return ",";
+        }
+        return key.label;
+    }
+
+    /**
+     * 2026-12-16 「，/。」键的副字形（句号）：中文用全角「。」，英文用半角「.」。
+     * chem 字段是构建期写死的全角字符，理由同 stackKeyLabel。
+     */
+    private String stackKeyChem(Key key) {
+        if (key.chem == null) return null;
+        if (!pinyinMode && key.chem.length() == 1) {
+            char c = key.chem.charAt(0);
+            if (c == '。') return ".";
+        }
+        return key.chem;
+    }
 
     /** 半角/全角标点：字形在字框左下角，按字框居中会明显偏左（客户意见 8）。 */
     private static final String PUNCT_CHARS = "，。、；：,.";
@@ -3293,6 +4452,30 @@ public class ChemKeyboardView extends View {
         android.graphics.Rect b = new android.graphics.Rect();
         p.getTextBounds(s, 0, 1, b);
         return b.exactCenterX();
+    }
+
+    /**
+     * 「，/。」键双行堆叠布局（2026-12-16）：主字在上、次字在下，两者同纵轴，整体在键内垂直居中。
+     *
+     * ⚠ 必须按**墨迹**（getTextBounds）而不是字框（FontMetrics）排：全角「，」的墨迹只有基线附近
+     * 一小撇、「。」只有一个小圆，按 18sp / 13sp 的字框居中会让两行墨迹挤在两行字框的中间、
+     * 整体明显偏心，两字之间的空白也远大于设计稿。
+     *
+     * 返回 { 主字绘制中心 y, 次字 baseline }：
+     * 前者回填给 drawKeyLabel（它内部按「cy - (ascent+descent)/2」算 baseline），
+     * 后者直接用于次字的 drawText。gap = 两行墨迹之间的空隙（像素）。
+     */
+    private float[] stackPunctLayout(String main, String sub, float cy, float gap) {
+        android.graphics.Rect mainB = new android.graphics.Rect();
+        android.graphics.Rect subB = new android.graphics.Rect();
+        textPaint.getTextBounds(main, 0, main.length(), mainB);
+        chemPaint.getTextBounds(sub, 0, sub.length(), subB);
+        float total = mainB.height() + gap + subB.height();
+        float top = cy - total / 2f;
+        float mainBaseline = top - mainB.top;
+        float subBaseline = top + mainB.height() + gap - subB.top;
+        return new float[]{mainBaseline + (fmKeyLetter.ascent + fmKeyLetter.descent) / 2f,
+                subBaseline};
     }
 
     /**
@@ -3344,7 +4527,10 @@ public class ChemKeyboardView extends View {
         float right = contentLeft + contentW - 7 * fs;
         float top = f[1] + (f[3] - f[1] - h) / 2f;
         rect.set(right - w, top, right, top + h);
-        pillPaint.setColor(darkMode ? 0xFF3A3A3A : 0xFFD9D9D9);
+        // 「切换输入法」灰底胶囊：跟随配色方案操作键色（无色 = 定稿 #D9D9D9/#3A3A3A 结构不变）
+        pillPaint.setColor(surfCache != null
+                ? surfCache[com.jhf.jiehuafa.ui.ColorSchemePrefs.SURF_SPECIAL]
+                : (darkMode ? 0xFF3A3A3A : 0xFFD9D9D9));
         fillRound(c, rect, h / 2f, pillPaint);
 
         int fg = darkMode ? 0xB3FFFFFF : 0x80000000;
@@ -3353,7 +4539,8 @@ public class ChemKeyboardView extends View {
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setTextSize(12 * fsText);
         textPaint.setColor(fg);
-        Paint.FontMetrics fm = textPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmSwitcher;
+        textPaint.getFontMetrics(fm);
         c.drawText("切换输入法", rect.left + 32 * fs,
                 top + h / 2f - (fm.ascent + fm.descent) / 2f, textPaint);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -3362,36 +4549,93 @@ public class ChemKeyboardView extends View {
     }
 
     /**
-     * 符号页左侧分类栏（187-1873 / 188-2117）：116×219 白卡，选中块 #EAEAEA 圆角 5（43 高）、17sp 黑字。
+     * 符号页底栏（2026-12-19 按 CyIME 结构重写，界面走项目统一规范）：
+     * [123 键帽][分类横滚卡][En 键帽][⌫ 键帽]，间距 8、高 40；
+     * 键帽 radius 圆角 + bgSpecial，分类卡 bgNormal + tabRadius、选中块 bgTabSel +
+     * tabSelRadius 并带 240ms 滑动过渡；卡两端渐隐遮罩提示可横滚（任务栏式）。
      */
     private void drawCategoryTabs(Canvas c) {
-        String[] names = currentCatNames();
-        int n = names.length;
+        float top = symBarTop(), h = symBarH();
+        int n = board().size();
         tabPaint.setTextSize(17 * fsText);
-        Paint.FontMetrics fm = tabPaint.getFontMetrics();
+        final Paint.FontMetrics fm = fmTab;
+        tabPaint.getFontMetrics(fm);
+        int fg = darkMode ? 0xB3FFFFFF : 0x80000000;
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        tabPaint.setTextAlign(Paint.Align.CENTER);
 
-        float top = rowTop(0);
-        rect.set(contentLeft + padH, top, contentLeft + padH + tabW, top + 219 * fsV);
-        rect2.set(rect.left, rect.top + 1f * d, rect.right, rect.bottom + 1f * d);
-        fillRound(c, rect2, tabRadius, shadowPaint);
+        // ---- 123 键帽 ----
+        float[] f = tabRectRaw(0);
+        rect.set(f[0], f[1], f[2], f[3]);
+        fillRound(c, rect, radius,
+                pressedRow == ROW_TAB && pressedCol == 0 ? bgPressed : bgSpecial);
+        textPaint.setTextSize(18 * fsText);
+        textPaint.setColor(labelColor);
+        textPaint.getFontMetrics(fm);
+        c.drawText("123", (f[0] + f[2]) / 2,
+                (f[1] + f[3]) / 2 - (fm.ascent + fm.descent) / 2, textPaint);
+
+        // ---- 分类横滚卡 ----
+        float cl = symTabCardLeft(), cr = symTabCardRight();
+        rect.set(cl, top, cr, top + h);
         fillRound(c, rect, tabRadius, bgNormal);
+        int save = c.save();
+        c.clipRect(cl, top, cr, top + h);
         // 选中块：动画中在旧/新分类之间插值，结束后正好罩住当前项
-        float[] target = tabHiRect(symbolCat);
+        float[] target = tabHiRect(symbolCat + 1);
         if (tabFrom >= 0 && tabT < 1f) {
-            float[] from = tabHiRect(tabFrom);
+            float[] from = tabHiRect(tabFrom + 1);
             rect.set(lerp(from[0], target[0], tabT), lerp(from[1], target[1], tabT),
                     lerp(from[2], target[2], tabT), lerp(from[3], target[3], tabT));
         } else {
             rect.set(target[0], target[1], target[2], target[3]);
         }
         fillRound(c, rect, tabSelRadius, bgTabSel);
-
-        tabPaint.setColor(labelColor);
+        tabPaint.setTextSize(17 * fsText);
+        tabPaint.getFontMetrics(fm);
         for (int i = 0; i < n; i++) {
-            float[] f = tabRect(i);
-            c.drawText(names[i], (f[0] + f[2]) / 2,
-                    (f[1] + f[3]) / 2 - (fm.ascent + fm.descent) / 2, tabPaint);
+            float[] r = tabRectRaw(i + 1);
+            if (r[2] < cl || r[0] > cr) continue;   // 滚出卡外的项不画
+            tabPaint.setColor(i == symbolCat ? labelColor : fg);
+            c.drawText(board().get(i).name, (r[0] + r[2]) / 2,
+                    (r[1] + r[3]) / 2 - (fm.ascent + fm.descent) / 2, tabPaint);
         }
+        // 两端渐隐：还有内容可滚时才画，遮罩色=卡底色
+        float fade = 12f * fs;
+        int cardC = bgNormal.getColor();
+        if (symTabScrollX > 0.5f) {
+            symFadePaint.setShader(new LinearGradient(cl, 0, cl + fade, 0,
+                    cardC, cardC & 0x00FFFFFF, Shader.TileMode.CLAMP));
+            c.drawRect(cl, top, cl + fade, top + h, symFadePaint);
+        }
+        if (symTabScrollX < symTabMaxScroll - 0.5f) {
+            symFadePaint.setShader(new LinearGradient(cr - fade, 0, cr, 0,
+                    cardC & 0x00FFFFFF, cardC, Shader.TileMode.CLAMP));
+            c.drawRect(cr - fade, top, cr, top + h, symFadePaint);
+        }
+        symFadePaint.setShader(null);
+        c.restoreToCount(save);
+
+        // ---- En 键帽（半角开关：开启=选中块底+强调字） ----
+        f = tabRectRaw(n + 1);
+        rect.set(f[0], f[1], f[2], f[3]);
+        fillRound(c, rect, radius,
+                pressedRow == ROW_TAB && pressedCol == n + 1 ? bgPressed
+                        : symAscii ? bgTabSel : bgSpecial);
+        textPaint.setTextSize(18 * fsText);
+        textPaint.setColor(symAscii ? accent : labelColor);
+        textPaint.getFontMetrics(fm);
+        c.drawText("En", (f[0] + f[2]) / 2,
+                (f[1] + f[3]) / 2 - (fm.ascent + fm.descent) / 2, textPaint);
+
+        // ---- ⌫ 键帽 ----
+        f = tabRectRaw(n + 2);
+        rect.set(f[0], f[1], f[2], f[3]);
+        fillRound(c, rect, radius,
+                pressedRow == ROW_TAB && pressedCol == n + 2 ? bgPressed : bgSpecial);
+        drawBitmapIcon(c, backspaceIcon, (f[0] + f[2]) / 2, (f[1] + f[3]) / 2,
+                21.5f * d, 21.5f * d, labelColor);
+        textPaint.setColor(labelColor);   // 恢复主循环字色基准
     }
 
     private static float lerp(float a, float b, float t) {
@@ -3419,7 +4663,8 @@ public class ChemKeyboardView extends View {
         fillRound(c, rect, 10 * d, bubblePaint);
         fillRound(c, rect, 10 * d, bubbleBorder);
         bubbleText.setTextSize(30 * d);
-        Paint.FontMetrics fm = bubbleText.getFontMetrics();
+        final Paint.FontMetrics fm = fmBubble;
+        bubbleText.getFontMetrics(fm);
         c.drawText(bubbleChar, bx + bw / 2, by + bh / 2 - (fm.ascent + fm.descent) / 2, bubbleText);
     }
 
@@ -3436,13 +4681,20 @@ public class ChemKeyboardView extends View {
         // 不把四张卡片整体下推（悬浮岛删除后底部本来就该空出来）。
         float y = padTopPx() + (page == PAGE_TOOLBAR ? 0f : topExtraPx());
         for (int i = 0; i < row; i++) y += rowH(i) + rowGap(i + 1);
+        // 2026-12-19 符号页网格行是纵向连续滚动的裁剪行：取键基准已含 floor(scroll/step)，
+        // 这里只减余数——减全额会双重扣除，内容随滚动飞出可见窗（滚到底整窗空白）
+        if (page == PAGE_SYMBOL && symScroll != null
+                && symbolCat >= 0 && symbolCat < symScroll.length) {
+            y -= symScroll[symbolCat] % symStepY();
+        }
         return y;
     }
 
     /** 数字页左侧运算符白卡矩形。 */
     private float[] opsCardRect() {
         float y = rowTop(0);
-        return new float[]{contentLeft + padH, y, contentLeft + padH + 75 * fs, y + 219 * fsV};
+        // 2026-12-19 底边与数字键帽末行底边严格对齐（原固定 219 与行数脱节）
+        return new float[]{contentLeft + padH, y, contentLeft + padH + 75 * fs, y + tabContentH()};
     }
 
     /**
@@ -3453,25 +4705,32 @@ public class ChemKeyboardView extends View {
         int w = getWidth();
         if (page == PAGE_TAB_NUM) return tabNumHit(x, y);
         if (page == PAGE_SYMBOL) {
-            String[] names = currentCatNames();
-            float cardTop = rowTop(0);
-            float cardBottom = cardTop + (mode == MODE_NORMAL ? 219 * fsV : tabContentH());
-            // 分类卡整块范围：块与块之间有空隙，落卡内时取最近的一项
-            if (x >= contentLeft + padH && x <= contentLeft + padH + tabW
-                    && y >= cardTop && y <= cardBottom) {
-                int bestI = 0;
-                float bestD = Float.MAX_VALUE;
-                for (int i = 0; i < names.length; i++) {
-                    float[] f = tabRect(i);
-                    if (x >= f[0] && x <= f[2] && y >= f[1] && y <= f[3]) return new int[]{ROW_TAB, i};
-                    float dist = Math.abs(y - (f[1] + f[3]) / 2);
-                    if (dist < bestD) {
-                        bestD = dist;
-                        bestI = i;
+            // 底栏（123 / 分类横滚卡 / En / ⌫）：命中区上下外扩 2 补足 40 高的触摸目标
+            float bt = symBarTop(), bh = symBarH();
+            if (y >= bt - 2f * fsV && y <= bt + bh + 2f * fsV) {
+                int n = board().size();
+                float[] f = tabRectRaw(0);
+                if (x >= f[0] && x <= f[2]) return new int[]{ROW_TAB, 0};
+                f = tabRectRaw(n + 1);
+                if (x >= f[0] && x <= f[2]) return new int[]{ROW_TAB, n + 1};
+                f = tabRectRaw(n + 2);
+                if (x >= f[0] && x <= f[2]) return new int[]{ROW_TAB, n + 2};
+                float cl = symTabCardLeft(), cr = symTabCardRight();
+                if (x >= cl && x <= cr) {
+                    for (int i = 1; i <= n; i++) {
+                        f = tabRectRaw(i);
+                        // 分类项只命中卡内可视段（滚出卡外的部分不可点）
+                        if (x >= Math.max(f[0], cl) && x <= Math.min(f[2], cr)) {
+                            return new int[]{ROW_TAB, i};
+                        }
                     }
                 }
-                return new int[]{ROW_TAB, bestI};
+                return null;
             }
+            if (y < symGridTop() - rowGap(0) / 2) return null;
+            // 可见窗下缘之外是底栏间隙：溢出行只在窗内可命中
+            if (y > symGridTop() + SYM_SHOWN_ROWS * symStepY()) return null;
+            // 全网格行走下方通用行扫描（keyRect 已含滚动与切页位移）
         }
         if (page == PAGE_TOOLBAR) {
             for (int i = 0; i < 6; i++) {
@@ -3482,7 +4741,7 @@ public class ChemKeyboardView extends View {
         if (page == PAGE_NUMBER) {
             float[] card = opsCardRect();
             if (x >= card[0] && x <= card[2] && y >= card[1] && y <= card[3]) {
-                int idx = (int) ((y - card[1] - 6 * fsV) / (35 * fsV));
+                int idx = (int) ((y - card[1]) * NUMBER_OPS.length / (card[3] - card[1]));
                 if (idx >= 0 && idx < NUMBER_OPS.length) return new int[]{ROW_OPS, idx};
             }
         }
@@ -3548,9 +4807,8 @@ public class ChemKeyboardView extends View {
                             return true;
                         }
                     }
-                    modePopupOpen = false;
+                    closeModePopupAnimated();
                     modePopupPressed = -1;
-                    invalidate();
                     return true;
                 }
                 // 自动模式反应栏（2026-11-08）：支持横向拖动，点击判定放到抬起时（与候选栏一致）
@@ -3579,10 +4837,26 @@ public class ChemKeyboardView extends View {
                 bubbleChar = null;
                 tapFeedback();
                 handler.removeCallbacks(backspaceRepeat);
-                // 芯片行与特殊卡（分类 / 运算符 / 工具栏）不参与长按
-                if (pressedRow >= 0 && !isChipRow(pressedRow)) {
+                // 符号页：手势状态初始化（停残留动画、起速度采样）
+                symGesture = SYM_G_NONE;
+                if (page == PAGE_SYMBOL) {
+                    symScrollAnimCat = -1;
+                    symPagerAnimStart = 0L;
+                    symTabAnimStart = 0L;
+                    symPager = 0f;
+                    if (symVT == null) symVT = VelocityTracker.obtain();
+                    else symVT.clear();
+                    symVT.addMovement(e);
+                    symLastX = e.getX();
+                    symLastY = e.getY();
+                }
+                // 芯片行与特殊卡（分类 / 运算符 / 工具栏）不参与长按；
+                // 例外：符号页底栏 ⌫ 支持长按连删（与主键盘删除键同手感）
+                boolean tabDel = page == PAGE_SYMBOL && pressedRow == ROW_TAB
+                        && pressedCol == board().size() + 2;
+                if ((pressedRow >= 0 && !isChipRow(pressedRow)) || tabDel) {
                     handler.postDelayed(longPressRunnable, 420);
-                    if (rowKeys(pressedRow).get(pressedCol).action == ACT_SHIFT) {
+                    if (pressedRow >= 0 && rowKeys(pressedRow).get(pressedCol).action == ACT_SHIFT) {
                         shiftPointerId = e.getPointerId(0);
                     }
                 }
@@ -3685,11 +4959,78 @@ public class ChemKeyboardView extends View {
                 cancelExtrasSlidOff(e);
                 curX = e.getX();
                 curY = e.getY();
+                // ---- 符号页手势（2026-12-19）：底栏横滚 / 网格纵滚 / 网格横滑切页 ----
+                if (page == PAGE_SYMBOL) {
+                    if (symVT != null) symVT.addMovement(e);
+                    if (symGesture == SYM_G_NONE && pressedRow != -1) {
+                        float adx = Math.abs(curX - downX), ady = Math.abs(curY - downY);
+                        if (pressedRow == ROW_TAB) {
+                            // 底栏：横向越阈接管为分类卡横滚（任务栏跟手）
+                            if (adx > symSlop() && adx > ady) {
+                                symGesture = SYM_G_TABS;
+                                handler.removeCallbacks(longPressRunnable);
+                                pressedRow = -1;
+                                pressedCol = -1;
+                                symTabScrollStart = symTabScrollX + (curX - downX);
+                            }
+                        } else if (pressedRow >= 0
+                                && Math.max(adx, ady) > symSlop()) {
+                            handler.removeCallbacks(longPressRunnable);
+                            dismissPopup();
+                            pressedRow = -1;
+                            pressedCol = -1;
+                            if (ady > adx) {
+                                symGesture = SYM_G_SCROLL;
+                                // 扣掉触发阈值再跟手，避免接管瞬间跳一个 slop
+                                float dy = curY - downY - Math.signum(curY - downY) * symSlop();
+                                symScroll[symbolCat] =
+                                        clampSymScroll(symbolCat, symScroll[symbolCat] - dy);
+                            } else {
+                                symGesture = SYM_G_PAGER;
+                                float dx = curX - downX - Math.signum(curX - downX) * symSlop();
+                                symPager = clamp(dx / symPageW(), -1f, 1f);
+                            }
+                            symLastX = curX;
+                            symLastY = curY;
+                            invalidate();
+                            return true;
+                        }
+                    }
+                    if (symGesture == SYM_G_TABS) {
+                        symTabScrollX = clamp(symTabScrollStart - (curX - downX),
+                                0f, symTabMaxScroll);
+                        symLastX = curX;
+                        invalidate();
+                        return true;
+                    }
+                    if (symGesture == SYM_G_SCROLL) {
+                        symScroll[symbolCat] =
+                                clampSymScroll(symbolCat, symScroll[symbolCat] - (curY - symLastY));
+                        symLastY = curY;
+                        invalidate();
+                        return true;
+                    }
+                    if (symGesture == SYM_G_PAGER) {
+                        float dx = curX - downX - Math.signum(curX - downX) * symSlop();
+                        float p = clamp(dx / symPageW(), -1f, 1f);
+                        // 无邻类一侧橡皮筋阻尼
+                        if (p > 0f && symbolCat == 0) p = Math.min(p, 0.3f);
+                        if (p < 0f && symbolCat >= board().size() - 1) p = Math.max(p, -0.3f);
+                        symPager = p;
+                        symLastX = curX;
+                        invalidate();
+                        return true;
+                    }
+                    symLastX = curX;
+                    symLastY = curY;
+                }
                 if (pressedRow < 0) return true;        // 分类 / 运算符 / 工具栏卡片：不做上滑判定
                 if (isChipRow(pressedRow)) return true; // 芯片行只做点按
                 if (popupShowing()) {
                     // 长按后不松手、直接滑到目标候选上，松手即输出（客户意见 3）
-                    int idx = popupHit(curX, getTop() + curY);
+                    // 2026-12-15 跟手修复：命中纵向范围放宽到触发键下方，手指在键帽上
+                    // 滑动即可切换候选；坐标统一为键盘局部坐标（与 popupBox 同系）。
+                    int idx = popupHit(curX, curY);
                     if (idx != popupIndex) {
                         popupIndex = idx;
                         notifyPopup();
@@ -3700,7 +5041,16 @@ public class ChemKeyboardView extends View {
                     handler.removeCallbacks(longPressRunnable);
                 }
                 Key key = rowKeys(pressedRow).get(pressedCol);
+                // 2026-12-15 客户要求：直接上滑输出键帽上显示的「次字符」——
+                // 化学字母键右下角是 chem（上滑化学符号，沿用），普通字母键右上角是 alt
+                // （数字/符号，原先 swipe 为空导致上滑无输出），两者都空才回退 swipe。
                 String up = (key.chem != null && !key.chem.isEmpty()) ? key.chem : key.swipe;
+                if ((up == null || up.isEmpty())
+                        && key.action == 0 && key.label != null && key.label.length() == 1
+                        && isAsciiLetter(key.label.charAt(0))
+                        && key.alt != null && !key.alt.isEmpty()) {
+                    up = key.alt;
+                }
                 if (!swipeFired && up != null && downY - curY > keyH * 0.55f) {
                     swipeFired = true;
                     bubbleChar = up;
@@ -3844,12 +5194,25 @@ public class ChemKeyboardView extends View {
             endShiftHold();
             return;
         }
+        // 符号页手势松手收口（惯性 / 吸附 / 切类判定），不再走点按结算
+        if (page == PAGE_SYMBOL && symGesture != SYM_G_NONE) {
+            finishSymGesture();
+            return;
+        }
         shiftPointerId = -1;
         if (pressedRow == ROW_TAB) {
             int[] hit = hitKey(x, y);
-            if (hit != null && hit[0] == ROW_TAB) setSymbolCategory(hit[1]);
             pressedRow = -1;
             invalidate();
+            if (hit != null && hit[0] == ROW_TAB && page == PAGE_SYMBOL) {
+                // 底栏统一索引：0=123、1..n=分类、n+1=En、n+2=⌫
+                int n = board().size();
+                int i = hit[1];
+                if (i == 0) fireAction(ACT_NUM);
+                else if (i == n + 1) fireAction(ACT_SYM_ASCII);
+                else if (i == n + 2) fireAction(ACT_BACK);
+                else setSymbolCategory(i - 1);
+            }
             return;
         }
         if (pressedRow == ROW_OPS) {
@@ -3857,11 +5220,21 @@ public class ChemKeyboardView extends View {
             int[] hit = hitKey(x, y);
             pressedRow = -1;
             invalidate();
-            if (hit != null && hit[0] == ROW_OPS) listener.onChar(NUMBER_OPS[hit[1]]);
+            if (hit != null && hit[0] == ROW_OPS) {
+                String op = NUMBER_OPS[hit[1]];
+                listener.onChar(op);
+                if ("=".equals(op)) {
+                    // 等号照常上屏（数字页可能只是单纯打式子），式子锁定：芯片定格
+                    calcLock();
+                } else {
+                    calcFeed(op);
+                }
+            }
             return;
         }
         if (pressedRow == ROW_CARD) {
-            // 应用设置 / 深色·浅色模式 / 键盘调节 / 键盘模式 / 悬浮键盘 / 剪切板
+            // 应用设置 / 深色·浅色模式 / 键盘调节 / 剪切板 / 键盘模式 / 悬浮键盘
+            // —— 顺序按 216-726 重排后的四列两行卡片排布
             int[] hit = hitKey(x, y);
             int idx = (hit != null && hit[0] == ROW_CARD) ? hit[1] : -1;
             pressedRow = -1;
@@ -3877,13 +5250,17 @@ public class ChemKeyboardView extends View {
                     listener.onAction(ACT_ADJUST);
                     break;
                 case 3:
-                    openModePopup();
-                    break;
-                case 4:
-                    listener.onAction(ACT_FLOAT);
-                    break;
-                case 5:
                     listener.onAction(ACT_CLIP);
+                    break;
+                case 4: {
+                    // 工具栏「键盘模式」：浮层底部居中对齐该卡片顶边
+                    float[] card = toolbarCardRect(4);
+                    rect2.set(card[0], card[1], card[2], card[3]);
+                    openModePopupAt(rect2);
+                    break;
+                }
+                case 5:
+                    listener.onAction(ACT_FLOAT);
                     break;
                 default:
                     break;
@@ -3914,16 +5291,29 @@ public class ChemKeyboardView extends View {
             String val = (popupIndex >= 0 && popupIndex < popupOpts.size())
                     ? popupOpts.get(popupIndex) : null;
             dismissPopup();
-            if (val != null) listener.onChar(val);
+            if (val != null) {
+                listener.onChar(val);
+                if (page == PAGE_NUMBER) calcFeed(val);
+            }
             pressedRow = -1;
             invalidate();
             return;
         }
         if (swipeFired) {
             listener.onChar(bubbleChar);
+            if (page == PAGE_NUMBER) calcFeed(bubbleChar);
         } else if (!longPressDone) {
             if (key.action != 0) fireAction(key.action);
-            else listener.onChar(key.input != null ? key.input : key.label);
+            else {
+                String out = key.input != null ? key.input : key.label;
+                listener.onChar(out);
+                if (page == PAGE_NUMBER) calcFeed(out);
+                // 符号网格上屏：记入 LRU 并重建分类表（「最近」即时更新）
+                if (page == PAGE_SYMBOL && pressedRow >= 0) {
+                    SymbolCategories.recordRecent(getContext(), out);
+                    rebuildBoard();
+                }
+            }
         }
         swipeFired = false;
         bubbleChar = null;
@@ -3938,13 +5328,21 @@ public class ChemKeyboardView extends View {
     private void fireSecondaryKey(Key key) {
         if (key == null) return;
         if (key.action == 0) {
-            listener.onChar(key.input != null ? key.input : key.label);
+            String out = key.input != null ? key.input : key.label;
+            listener.onChar(out);
+            if (page == PAGE_NUMBER) calcFeed(out);
             return;
         }
         switch (key.action) {
             case ACT_SPACE:
             case ACT_ENTER:
+                if (page == PAGE_NUMBER) calcReset();
+                listener.onAction(key.action);
+                break;
             case ACT_BACK:
+                if (page == PAGE_NUMBER) calcBackspace();
+                listener.onAction(key.action);
+                break;
             case ACT_LANG:
             case ACT_CASE:
             case ACT_MODE:
@@ -3994,7 +5392,13 @@ public class ChemKeyboardView extends View {
                 setPage(tablet && mode == MODE_NORMAL ? PAGE_TAB_NUM : PAGE_NUMBER);
                 return;
             case ACT_SYMBOL:
+                rebuildBoard();   // 注入最新 LRU
                 setPage(PAGE_SYMBOL);
+                return;
+            case ACT_SYM_ASCII:
+                symAscii = !symAscii;
+                symHalfCacheValid = false;
+                invalidate();
                 return;
             case ACT_BACK_KB:
                 setPage(PAGE_LETTER);
@@ -4023,14 +5427,191 @@ public class ChemKeyboardView extends View {
             case ACT_UNDO:
                 undoReact();
                 return;
+            case ACT_BACK:
+                if (page == PAGE_NUMBER) calcBackspace();
+                listener.onAction(action);
+                return;
+            case ACT_SPACE:
+            case ACT_ENTER:
+                if (page == PAGE_NUMBER) calcReset();
+                listener.onAction(action);
+                return;
             default:
                 listener.onAction(action);
         }
     }
 
+    // ---------------- 数字页计算器（2026-12-19） ----------------
+
+    /** 喂入一个键帽字符并重算：数字 / 小数点追加，运算符替换末位运算符，% 为后缀百分号。 */
+    private void calcFeed(String s) {
+        if (s == null || s.length() != 1) return;
+        char c = s.charAt(0);
+        // 已锁定（刚按过「=」）再敲键帽 = 另起一段新式子，定格的结果芯片让位
+        if (calcLocked) {
+            calcLocked = false;
+            calcExpr.setLength(0);
+        }
+        int len = calcExpr.length();
+        char last = len > 0 ? calcExpr.charAt(len - 1) : 0;
+        if (c >= '0' && c <= '9') {
+            calcExpr.append(c);
+        } else if (c == '.') {
+            // 同一数字段防重复小数点；段首小数点自动补 0
+            for (int j = len - 1; j >= 0; j--) {
+                char ch = calcExpr.charAt(j);
+                if (ch == '.') return;
+                if (isCalcOp(ch)) break;
+            }
+            if (len == 0 || isCalcOp(last)) calcExpr.append('0');
+            calcExpr.append('.');
+        } else if (isCalcOp(c)) {
+            if (len == 0) {
+                if (c != '-') return;   // 空式只允许负号开头
+                calcExpr.append(c);
+            } else if (isCalcOp(last)) {
+                calcExpr.setCharAt(len - 1, c);   // 连续运算符替换末位
+            } else {
+                calcExpr.append(c);
+            }
+        } else if (c == '%') {
+            if (len == 0 || !((last >= '0' && last <= '9') || last == '.' || last == '%')) return;
+            calcExpr.append(c);
+        } else {
+            return;   // 其余字符不入式子
+        }
+        calcRecompute();
+    }
+
+    /** 按「=」锁定式子：等号已照常上屏，结果芯片定格保留，不再随后续按键自动改写。 */
+    private void calcLock() {
+        if (calcExpr.length() == 0 || calcResult == null) return;
+        calcLocked = true;
+    }
+
+    /** 退格：弹掉式子末位字符并重算。 */
+    private void calcBackspace() {
+        // 锁定态退格删掉的是输入框里的「=」：解锁，式子恢复可编辑、芯片重新跟随
+        if (calcLocked) {
+            calcLocked = false;
+            calcRecompute();
+            return;
+        }
+        if (calcExpr.length() == 0) return;
+        calcExpr.deleteCharAt(calcExpr.length() - 1);
+        calcRecompute();
+    }
+
+    /** 清空式子与结果（切页 / 空格 / 回车 / 收起键盘复位）。 */
+    public void calcReset() {
+        if (calcExpr.length() == 0 && calcResult == null) {
+            calcLocked = false;
+            return;
+        }
+        calcExpr.setLength(0);
+        calcResult = null;
+        calcLocked = false;
+        if (listener != null) listener.onCalcChanged("", null);
+    }
+
+    /**
+     * 候选栏芯片点击上屏结果（2026-12-19 客户确认）：式子字符照常上屏，故未锁定时补一个
+     * 「=」再接结果（1+3 → 1+3=4）；已按过「=」锁定时输入框末尾已有等号，只补结果。
+     */
+    public void commitCalcResult() {
+        if (calcResult == null || listener == null) return;
+        listener.onChar(calcLocked ? calcResult : "=" + calcResult);
+        calcReset();
+    }
+
+    private void calcRecompute() {
+        calcResult = evalCalc(calcExpr.toString());
+        if (listener != null) listener.onCalcChanged(calcExpr.toString(), calcResult);
+    }
+
+    private static boolean isCalcOp(char c) {
+        return c == '+' || c == '-' || c == '×' || c == '÷';
+    }
+
+    /** 计算式子：先 ×÷ 后 +−，% 后缀 /100；不完整式子 / 除零返回 null。 */
+    private static String evalCalc(String expr) {
+        int end = expr.length();
+        while (end > 0 && isCalcOp(expr.charAt(end - 1))) end--;
+        if (end == 0) return null;
+        String s = expr.substring(0, end);
+        // 只有一个操作数（如「5」）时不构成运算，不显示芯片；带 % 的后缀式子仍计算。
+        boolean hasCalc = s.indexOf('%') >= 0;
+        if (!hasCalc) {
+            // 首字符的负号是取值符号而非运算符，不计入
+            for (int k = (s.charAt(0) == '-' ? 1 : 0); k < s.length(); k++) {
+                if (isCalcOp(s.charAt(k))) { hasCalc = true; break; }
+            }
+        }
+        if (!hasCalc) return null;
+        List<Double> nums = new ArrayList<>();
+        List<Character> ops = new ArrayList<>();
+        int i = 0, n = s.length();
+        while (i < n) {
+            int start = i;
+            if (i == 0 && (s.charAt(i) == '+' || s.charAt(i) == '-')) i++;
+            boolean hasDigit = false;
+            while (i < n && ((s.charAt(i) >= '0' && s.charAt(i) <= '9') || s.charAt(i) == '.')) {
+                if (s.charAt(i) != '.') hasDigit = true;
+                i++;
+            }
+            if (!hasDigit) return null;
+            int pct = 0;
+            while (i < n && s.charAt(i) == '%') { pct++; i++; }
+            double v;
+            try {
+                v = Double.parseDouble(s.substring(start, i - pct));
+            } catch (NumberFormatException e) {
+                return null;
+            }
+            for (int k = 0; k < pct; k++) v /= 100.0;
+            nums.add(v);
+            if (i < n) {
+                char op = s.charAt(i);
+                if (!isCalcOp(op)) return null;
+                ops.add(op);
+                i++;
+            }
+        }
+        if (nums.isEmpty()) return null;
+        // 第一遍 ×÷，第二遍 +−
+        List<Double> n2 = new ArrayList<>();
+        List<Character> o2 = new ArrayList<>();
+        n2.add(nums.get(0));
+        for (int k = 0; k < ops.size(); k++) {
+            char op = ops.get(k);
+            double b = nums.get(k + 1);
+            if (op == '×') {
+                n2.set(n2.size() - 1, n2.get(n2.size() - 1) * b);
+            } else if (op == '÷') {
+                if (b == 0) return null;
+                n2.set(n2.size() - 1, n2.get(n2.size() - 1) / b);
+            } else {
+                o2.add(op);
+                n2.add(b);
+            }
+        }
+        double r = n2.get(0);
+        for (int k = 0; k < o2.size(); k++) {
+            r = o2.get(k) == '+' ? r + n2.get(k + 1) : r - n2.get(k + 1);
+        }
+        if (Double.isNaN(r) || Double.isInfinite(r)) return null;
+        if (r == Math.rint(r) && Math.abs(r) < 1e15) return String.valueOf((long) r);
+        String t = String.format(java.util.Locale.ROOT, "%.8f", r);
+        int e = t.length();
+        while (e > 0 && t.charAt(e - 1) == '0') e--;
+        if (e > 0 && t.charAt(e - 1) == '.') e--;
+        return t.substring(0, e);
+    }
+
     /** 切换自动 / 手动化学输入模式。 */
     private void toggleAutoMode() {
         chemAutoMode = !chemAutoMode;
+        startAutoToggleAnim();
         reactionState = REACT_EDITING;
         reactionSlots.clear();
         cancelSlotAnim();
@@ -4046,9 +5627,79 @@ public class ChemKeyboardView extends View {
             ensureAutoRows();
             setPage(PAGE_LETTER);
         }
-        // 反应栏改变了键盘内容高度，必须重新测量（setPage 在已处于字母页时会提前 return）
+        // 反应栏改变了键盘内容高度，必须重新测量（setPage 已处于字母页时会提前 return）
         requestLayout();
         invalidate();
+        // 开启与关闭都要让宿主保证「窗口已让出一行」：开启时撑高，关闭时保持撑高到动画结束，
+        // 卡片才能逐帧生长 / 收缩；宿主不支持（浮窗模式）时直接瞬变
+        boolean canAnimate = listener != null && listener.onChemAutoBarExpand(56f * fsV);
+        animateAutoBar(chemAutoMode ? 1f : 0f, canAnimate);
+    }
+
+    /**
+     * 自动模式开关过渡动画（2026-12-15）：轨道色 / 圆点位置 / 圆点色按项目统一 280ms
+     * iOS 缓出曲线（0.16/0.84/0.22/1）插值。
+     * 改为自绘帧驱动（原先用 ValueAnimator，客户实测不出动画）：每次绘制读系统时钟推进
+     * 进度并 postInvalidateOnAnimation 续帧，不受系统「动画时长缩放」与 IME 窗口事务影响。
+     * 连续快速点按从当前进度重新起跑，不跳变。
+     */
+    private void startAutoToggleAnim() {
+        autoToggleFrom = autoTogglePos;
+        autoToggleAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    /** 推进开关动画并返回当前视觉进度（0=关 / 1=开）；无进行中动画时返回静止值。 */
+    private float advanceAutoToggleAnim() {
+        if (autoToggleAnimStart == 0L) return autoTogglePos;
+        float raw = (SystemClock.uptimeMillis() - autoToggleAnimStart)
+                / (float) AUTO_TOGGLE_DUR;
+        float target = chemAutoMode ? 1f : 0f;
+        if (raw >= 1f) {
+            autoTogglePos = target;
+            autoToggleAnimStart = 0L;
+            return autoTogglePos;
+        }
+        float eased = MIUIX_EASE_ENTER.getInterpolation(Math.max(0f, raw));
+        autoTogglePos = autoToggleFrom + (target - autoToggleFrom) * eased;
+        postInvalidateOnAnimation();   // 安排下一帧继续推进
+        return autoTogglePos;
+    }
+
+    /**
+     * 反应栏高度过渡（2026-12-15）：250ms 减速插值，高度与淡入同步。
+     * 逐帧 requestLayout 只改变键盘卡片高度，不改变输入窗口高度（窗口已由宿主预先撑高），
+     * 因此不会出现窗口重排与绘制帧错位导致的键帽抽搐。
+     */
+    private void animateAutoBar(float target, boolean animate) {
+        if (autoBarAnimator != null) {
+            // 先摘掉监听：cancel 也会回调 onAnimationEnd，避免误触发「收起完成」
+            autoBarAnimator.removeAllListeners();
+            autoBarAnimator.cancel();
+        }
+        if (!animate || autoBarProgress == target) {
+            autoBarProgress = target;
+            requestLayout();
+            invalidate();
+            if (target <= 0f && listener != null) listener.onChemAutoBarCollapsed();
+            return;
+        }
+        autoBarAnimator = ValueAnimator.ofFloat(autoBarProgress, target);
+        autoBarAnimator.setDuration(250);
+        // 展开与收起都用 Miuix 减速曲线（快起缓停）
+        autoBarAnimator.setInterpolator(MIUIX_EASE_ENTER);
+        autoBarAnimator.addUpdateListener(a -> {
+            autoBarProgress = (float) a.getAnimatedValue();
+            requestLayout();
+            invalidate();
+        });
+        autoBarAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(android.animation.Animator animation) {
+                if (target <= 0f && listener != null) listener.onChemAutoBarCollapsed();
+            }
+        });
+        autoBarAnimator.start();
     }
 
     /** 确认当前组合区内容为一个反应物槽。 */
@@ -4153,21 +5804,19 @@ public class ChemKeyboardView extends View {
 
     /** 多条匹配时弹窗让用户选择。 */
     private void showReactionPicker(final List<ReactionEngine.Reaction> results) {
-        String[] items = new String[results.size()];
+        final String[] items = new String[results.size()];
         for (int i = 0; i < results.size(); i++) {
             items[i] = results.get(i).displayEquation(reactionSlots);
         }
+        // 2026-12-15：优先走服务侧 inputHost overlay（Miuix ComposeView，ReactionPicker.kt），
+        // 与 ResizeOverlay / ClipPanel 同模式。Dialog 窗口在 IME 里焦点/触摸不可靠（两轮实测失败）。
+        if (listener != null
+                && listener.showReactionPicker(items, (d, which) -> applyReactionPick(results.get(which)))) {
+            return;
+        }
         AlertDialog dialog = new AlertDialog.Builder(getContext())
                 .setTitle("选择反应")
-                .setItems(items, (d, which) -> {
-                    balancedReaction = results.get(which);
-                    balancedDisplay = results.get(which).displayEquation(reactionSlots);
-                    reactionState = REACT_BALANCED;
-                    resetReactScroll();
-                    requestLayout();
-                    invalidate();
-                    notifyReactionState(true);
-                })
+                .setItems(items, (d, which) -> applyReactionPick(results.get(which)))
                 .create();
         // 输入法窗口没有 Activity token，直接 show() 会抛 BadTokenException；
         // 改成附着在键盘窗口的对话框类型，并复用键盘 View 的 window token。
@@ -4178,6 +5827,17 @@ public class ChemKeyboardView extends View {
             dialog.getWindow().setAttributes(lp);
         }
         dialog.show();
+    }
+
+    /** 选中某条方程式后的状态切换（原内联在 setItems 回调里，抽出供两种弹窗复用）。 */
+    private void applyReactionPick(ReactionEngine.Reaction reaction) {
+        balancedReaction = reaction;
+        balancedDisplay = reaction.displayEquation(reactionSlots);
+        reactionState = REACT_BALANCED;
+        resetReactScroll();
+        requestLayout();
+        invalidate();
+        notifyReactionState(true);
     }
 
     /** 通知服务侧切换候选栏按钮（配平态显示撤销/确认，其余状态恢复原有按钮）。 */
@@ -4254,17 +5914,81 @@ public class ChemKeyboardView extends View {
         listener.onAction(ACT_ENTER);
     }
 
-    /** 打开模式选择浮层（左下角芯片①上方）。 */
+    /** 打开模式选择浮层（默认锚点：左下角芯片①上方）。 */
     private void openModePopup() {
+        modePopupAnchor.setEmpty();
+        openModePopupAt(null);
+    }
+
+    /** 打开模式选择浮层，anchor = 触发按钮矩形（null 用左下角芯片）。 */
+    private void openModePopupAt(RectF anchor) {
+        if (anchor != null) modePopupAnchor.set(anchor); else modePopupAnchor.setEmpty();
         computeModePopupBox();
         modePopupOpen = true;
+        modePopupClosing = false;
         modePopupPressed = -1;
-        invalidate();
+        // 全新打开从头淡入；若正处在收起动画中重新打开，则从当前进度续跑
+        if (modePopupClosing || modePopupAnimStart != 0L) {
+            modePopupAnimFrom = modePopupAnim;
+        } else {
+            modePopupAnim = 0f;
+            modePopupAnimFrom = 0f;
+        }
+        modePopupAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    /** 收起浮层（带淡出动画）：外部点击关闭走这里，选中项后由调用方直接关闭。 */
+    private void closeModePopupAnimated() {
+        if (!modePopupOpen) return;
+        modePopupClosing = true;
+        modePopupAnimFrom = modePopupAnim;
+        modePopupAnimStart = SystemClock.uptimeMillis();
+        postInvalidateOnAnimation();
+    }
+
+    /** 推进浮层显隐动画并返回进度 0..1；结束后收起态自动关闭浮层。 */
+    private float advanceModePopupAnim() {
+        if (modePopupAnimStart == 0L) return modePopupAnim;
+        final float target = modePopupClosing ? 0f : 1f;
+        long elapsed = SystemClock.uptimeMillis() - modePopupAnimStart;
+        float raw = Math.min(1f, elapsed / (float) MODE_POPUP_ANIM_DUR);
+        modePopupAnim = modePopupAnimFrom
+                + (target - modePopupAnimFrom) * MIUIX_EASE_ENTER.getInterpolation(raw);
+        if (raw >= 1f) {
+            modePopupAnim = target;
+            modePopupAnimStart = 0L;
+            if (modePopupClosing) {
+                modePopupOpen = false;
+                modePopupClosing = false;
+            }
+        } else {
+            postInvalidateOnAnimation();
+        }
+        return modePopupAnim;
     }
 
     /** 供候选字界面底部「选择键盘模式」调用（2026-11-01）：与键盘上的芯片走同一浮层。 */
     public void showModePopup() {
         openModePopup();
+    }
+
+    /**
+     * 以某个按钮为锚点打开模式浮层（2026-12-15）：候选栏「键盘图标」等位于键盘上方的按钮走这里，
+     * 气泡水平居中对齐该按钮；按钮在键盘外时受窗口边界限制，气泡贴住键盘顶部后仍与按钮同轴。
+     */
+    public void showModePopupAtView(android.view.View anchor) {
+        if (anchor == null || anchor.getWidth() <= 0) {
+            showModePopup();
+            return;
+        }
+        int[] a = new int[2];
+        anchor.getLocationOnScreen(a);
+        int[] k = new int[2];
+        getLocationOnScreen(k);
+        float l = a[0] - k[0], t = a[1] - k[1];
+        anchorRect.set(l, t, l + anchor.getWidth(), t + anchor.getHeight());
+        openModePopupAt(anchorRect);
     }
 
     /** 供服务侧品牌圆键长按调用（2026-11-04）：品牌键单击改开工具栏后，符号页入口由长按保留。 */
@@ -4296,7 +6020,17 @@ public class ChemKeyboardView extends View {
     // ---------------- 长按多选 ----------------
 
     private void fireLongPress() {
-        if (pressedRow < 0 || pressedCol < 0 || swipeFired) return;
+        if (pressedCol < 0 || swipeFired) return;
+        if (pressedRow == ROW_TAB) {
+            // 符号页底栏 ⌫：长按连删（与主键盘删除键同手感）
+            if (page == PAGE_SYMBOL && pressedCol == board().size() + 2) {
+                longPressDone = true;
+                listener.onAction(ACT_BACK);
+                handler.postDelayed(backspaceRepeat, 70);
+            }
+            return;
+        }
+        if (pressedRow < 0) return;
         if (isChipRow(pressedRow)) return;
         List<Key> keys = rowKeys(pressedRow);
         if (pressedCol >= keys.size()) return;
@@ -4311,6 +6045,7 @@ public class ChemKeyboardView extends View {
         if (key.action == ACT_BACK) {
             // 长按删除：先删一个，之后每 70ms 连续删除，松手停止（2026-10-25 新需求）
             longPressDone = true;
+            if (page == PAGE_NUMBER) calcBackspace();
             listener.onAction(ACT_BACK);
             handler.postDelayed(backspaceRepeat, 70);
             return;
@@ -4360,8 +6095,8 @@ public class ChemKeyboardView extends View {
             addOpt(opts, key.alt);
             String label = key.label;
             if (label != null && label.length() == 1 && Character.isLetter(label.charAt(0))) {
-                addOpt(opts, label.toUpperCase());
-                addOpt(opts, label.toLowerCase());
+                addOpt(opts, label.toUpperCase(java.util.Locale.ROOT));
+                addOpt(opts, label.toLowerCase(java.util.Locale.ROOT));
                 // 2026-11-02 客户要求：韵母键 A/E/I/O/U 长按列出四个汉语拼音声调
                 addToneOpts(opts, Character.toLowerCase(label.charAt(0)));
             } else {
@@ -4380,8 +6115,8 @@ public class ChemKeyboardView extends View {
         String label = key.label;
         if (label != null && label.length() == 1 && Character.isLetter(label.charAt(0))) {
             addOpt(opts, superscriptOf(label));           // 字母上角标
-            addOpt(opts, label.toUpperCase());            // 大写
-            addOpt(opts, label.toLowerCase());            // 小写
+            addOpt(opts, label.toUpperCase(java.util.Locale.ROOT));            // 大写
+            addOpt(opts, label.toLowerCase(java.util.Locale.ROOT));            // 小写
         } else {
             addOpt(opts, label);
         }
@@ -4417,8 +6152,11 @@ public class ChemKeyboardView extends View {
     /**
      * 显示长按浮层。
      *
-     * 坐标换算到 **IME 根布局坐标系**：键盘 View 画不出自己上方的内容（会被父容器裁掉），
-     * 所以真正的绘制交给服务侧叠在根布局上的 overlay，键盘只负责算位置和跟踪手指。
+     * 坐标一律用 **键盘自身局部坐标**：键盘外层还有「抓手条 + 候选栏」一层容器，
+     * 这里的 getTop() 恒为 0（键盘是 kbSlot 的顶对齐子 View），拿它当根布局坐标会让
+     * 浮层整体上移一整个候选栏高度（表现为第一行贴顶勉强正常、下面两行越往下偏越多）。
+     * 由服务侧 JhfImeService.onLongPressPopup 用窗口坐标把键盘局部坐标平移到浮层父容器
+     * （floatCard）坐标后再绘制，键盘只负责算位置和跟踪手指。
      * 气泡尺寸按 177-751 / 224-12 设计稿（56 高，三项 111 宽 / 带四声调 233 宽）。
      */
     private void showPopup(List<String> opts) {
@@ -4429,11 +6167,12 @@ public class ChemKeyboardView extends View {
         float bh = KeyPopupView.POPUP_H * d;
         float bx = (f[0] + f[2]) / 2 - bw / 2;
         bx = Math.max(contentLeft + padH, Math.min(bx, contentLeft + contentW - bw - padH));
-        float by = getTop() + f[1] - bh - 4 * d;
-        if (by < 0) by = 0;                        // 上方空间不足就贴顶（可盖住候选栏）
+        // 2026-12-15 客户要求：气泡底部贴紧触发键帽顶部（原留 4dp 间隙）；
+        // 允许 y 为负——浮层在父容器里可以盖住候选栏，由服务侧统一平移。
+        float by = f[1] - bh;
         popupBox.set(bx, by, bx + bw, by + bh);
         popupAnchorX = (f[0] + f[2]) / 2;
-        popupAnchorY = getTop() + f[1];
+        popupAnchorY = f[1];
         notifyPopup();
         invalidate();
     }
@@ -4452,20 +6191,25 @@ public class ChemKeyboardView extends View {
         }
     }
 
-    /** 手指落在浮层第几个候选上（-1 = 不在浮层内）。入参是 IME 根布局坐标。 */
-    private int popupHit(float rootX, float rootY) {
-        if (popupOpts == null || !popupBox.contains(rootX, rootY)) return -1;
+    /** 手指落在浮层第几个候选上（-1 = 不在浮层内）。入参是**键盘局部坐标**（与 popupBox 同系）。 */
+    private int popupHit(float x, float y) {
+        if (popupOpts == null) return -1;
+        // 2026-12-15 跟手修复：不再要求手指进入气泡矩形（气泡在键帽上方，长按时手指还在
+        // 键帽上，原逻辑一直命中 -1，表现为「不跟手」）。纵向放宽到「气泡顶 ~ 触发键下方
+        // 两行」，横向按手指 x 在气泡内的相对位置取项，超出两端自然夹到首/末项。
+        float bottomLimit = popupBox.bottom + keyH * 2f;
+        if (y < popupBox.top || y > bottomLimit) return -1;
         int n = popupOpts.size();
-        float x = rootX - popupBox.left;
+        float relX = x - popupBox.left;
         float symL = KeyPopupView.itemLeft(0, n) * d;
         float blueL = KeyPopupView.itemLeft(1, n) * d;
         float runL = KeyPopupView.itemLeft(2, n) * d;
         float mid1 = (symL + KeyPopupView.SYM_W * d + blueL) / 2;      // 符号｜蓝格
         float mid2 = (blueL + KeyPopupView.BLUE_W * d + runL) / 2;     // 蓝格｜变体串
-        if (x < mid1) return 0;
-        if (n < 3 || x < mid2) return 1;
+        if (relX < mid1) return 0;
+        if (n < 3 || relX < mid2) return 1;
         float slot = (KeyPopupView.wide(n) ? KeyPopupView.SLOT_W : KeyPopupView.CHAR_W) * d;
-        int idx = 2 + (int) ((x - runL) / slot);
+        int idx = 2 + (int) ((relX - runL) / slot);
         return Math.max(2, Math.min(idx, n - 1));
     }
 }

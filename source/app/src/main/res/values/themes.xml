@@ -1,16 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+    <!-- 基础主题：所有 API 版本共用的属性。
+         需要高版本 API 的属性拆到 values-v27 / values-v29，避免低版本 lint 报 NewApi
+         （低版本会忽略未知属性，但分文件夹更规范、也可被静态检查验证）。 -->
+    <style name="AppThemeBase" parent="android:Theme.Material.Light.NoActionBar">
         <item name="android:colorPrimary">#05BEC1</item>
         <item name="android:colorPrimaryDark">#05696B</item>
         <item name="android:colorAccent">#05BEC1</item>
         <item name="android:statusBarColor">#05696B</item>
         <item name="android:windowBackground">#EAEAEA</item>
-        <!-- 沉浸式导航栏（2026-11-01）：与页面底色同色，关闭系统对比度黑纱，避免底部黑条 -->
+        <!-- 沉浸式导航栏（2026-11-01）：与页面底色同色，避免底部黑条 -->
         <item name="android:navigationBarColor">#EAEAEA</item>
-        <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:enforceNavigationBarContrast">false</item>
-        <!-- 应用自管深浅主题，禁止系统 Force Dark 反转自绘颜色（否则浅色页黑字被反转成白字） -->
-        <item name="android:forceDarkAllowed">false</item>
     </style>
+
+    <style name="AppTheme" parent="AppThemeBase" />
 </resources>

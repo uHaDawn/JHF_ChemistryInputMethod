@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 候选栏收起键的无柄箭头：Miuix ChevronBackward（向左无柄箭头）
+     图形来自 Miuix miuix-icons-symbol 0.9.5-rc06 的 ChevronBackward 符号（TrueType 轮廓解码，默认字重 330），
+     沿中心逆时针旋转 90° 使箭头朝下，与「收起键盘」语义一致；
+     固有尺寸取 18dp（图形实际约 13.6×7.5dp），与原 ic_chevron_down_small 的 13×7 观感一致。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="18dp"
+    android:height="18dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FF000000"
+        android:pathData="M12.31,16.89 Q12.18,17.02 11.98,17.02 Q11.78,17.02 11.64,16.87 L3.10,8.32 Q2.92,8.14 2.93,7.95 Q2.94,7.76 3.19,7.51 L3.52,7.18 Q3.68,7.02 3.86,7.00 Q4.04,6.98 4.19,7.13 L11.98,14.91 L19.76,7.13 Q19.90,6.98 20.10,6.99 Q20.30,7.00 20.45,7.13 L20.95,7.65 Q21.08,7.78 21.07,7.96 Q21.06,8.14 20.91,8.28 Z" />
+</vector>

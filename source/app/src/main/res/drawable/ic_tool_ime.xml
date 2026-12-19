@@ -1,25 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 「切换输入法」图标：客户 2026-11-09 提供的 132×24 图标条第 4 个（左右双向箭头），
-     运行时 tint 着色；原图 x 从 83 起，用 group 平移回 24 画布内居中。 -->
+<!-- 「切换输入法」图标（2026-12-19 客户提供 SVG 替换原 2026-11-09 双向箭头）：
+     16×16 viewBox，stroke 0.833 / round cap/join，原图套 g transform="rotate(90 8 8)"
+     已把旋转结果直接烘焙进路径坐标（(x,y) → (16-y, x)）；rect 已转为 path。
+     运行时 tint 着色。 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
-    <group android:translateX="-81">
-        <path
-            android:fillColor="#00000000"
-            android:strokeColor="#FF000000"
-            android:strokeWidth="1.2"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:pathData="M83 9H103L98 4" />
-        <path
-            android:fillColor="#00000000"
-            android:strokeColor="#FF000000"
-            android:strokeWidth="1.2"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:pathData="M103 15L83 15L88 20" />
-    </group>
+    android:viewportWidth="16"
+    android:viewportHeight="16">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="0.833"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M4.25,2.25 L11.75,2.25 A2,2 0 0,1 13.75,4.25 L13.75,11.75 A2,2 0 0,1 11.75,13.75 L4.25,13.75 A2,2 0 0,1 2.25,11.75 L2.25,4.25 A2,2 0 0,1 4.25,2.25 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="0.833"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M9.5,4.75 L9.5,11.25 L11.25,9.5" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="0.833"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M6.5,11.25 L6.5,4.75 L4.75,6.5" />
 </vector>

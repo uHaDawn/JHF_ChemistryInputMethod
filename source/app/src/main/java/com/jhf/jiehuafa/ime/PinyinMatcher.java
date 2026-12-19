@@ -90,7 +90,7 @@ public class PinyinMatcher {
 
     /** 匹配：rank 0=全拼精确 1=全拼前缀 2=首字母精确 3=首字母前缀。 */
     public List<Candidate> match(String typedRaw, int limit) {
-        String typed = typedRaw.toLowerCase().replaceAll("[^a-z]", "");
+        String typed = typedRaw.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z]", "");
         List<Entry> exact = new ArrayList<>(), prefix = new ArrayList<>();
         List<Entry> ini = new ArrayList<>(), iniP = new ArrayList<>();
         if (!typed.isEmpty()) {

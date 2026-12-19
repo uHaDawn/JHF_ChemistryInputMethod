@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 29+：关闭系统导航栏对比度黑纱；禁止系统 Force Dark 反转自绘颜色。
+         同名 style 在 v29 目录会整体覆盖 v27，故这里需重复 windowLightNavigationBar。 -->
+    <style name="AppTheme" parent="AppThemeBase">
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

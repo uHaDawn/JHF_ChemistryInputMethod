@@ -1,5 +1,10 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- miuix-glass 传递依赖 miuix-blur（minSdk 33）；本项目 minSdk 24，
+         按官方玻璃表面指南 overrideLibrary，低于 Android 13 玻璃退化为不透明 -->
+    <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
 
     <!-- 按键触感反馈（2026-10-26）：按键震动需要 VIBRATE 权限 -->
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -63,6 +68,37 @@
 
         <activity
             android:name=".AboutActivity"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false" />
+
+        <!-- 开发调试页（2026-12-13 Miuix 重做，合并原 Miuix 验证页）：仅 Gradle 链包含，Java 反射跳转 -->
+        <activity
+            android:name=".debug.DebugActivity"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false" />
+
+        <!-- 界面模板示例页（2026-12-13 由原模板页改名保留，从开发调试页进入） -->
+        <activity
+            android:name=".TemplatePreviewActivity"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false" />
+
+        <!-- 空白笔记页（2026-12-13）：进入自动唤起键盘，adjustResize 让输入区随键盘上移 -->
+        <activity
+            android:name=".NoteActivity"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- 配色二级页（2026-12-14）：个性化 → 显示 → 配色，应用/键盘配色方案与统一开关 -->
+        <activity
+            android:name=".ColorActivity"
+            android:enableOnBackInvokedCallback="true"
+            android:exported="false" />
+
+        <!-- 模型管理二级页（智能联想 A 方案，2026-12-15）：功能 → 输入法模型管理 -->
+        <activity
+            android:name=".ModelActivity"
             android:enableOnBackInvokedCallback="true"
             android:exported="false" />
 

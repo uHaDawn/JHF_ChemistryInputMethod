@@ -49,6 +49,10 @@ import com.jhf.jiehuafa.SmoothCorners;
  * 手指滑动到的候选换成蓝格高亮（#2E73F3）+ 白字。
  *
  * 修改日志：
+ *   2026-12-15 跟手修复（客户反馈）：几何未变化时不再重复 setLayoutParams
+ *              （每次调用都会触发一轮测量/布局，是滑动选择发滞、跟不上手指的原因之一）。
+ *   2026-12-14 键盘配色随方案：气泡键帽底色改走 ColorSchemePrefs.keyboardKeyCap
+ *              （跟随字符键帽色，无色 = 定稿值不变）。
  *   2026-11-02 按 177-751 / 177-1655 / 224-12 一比一重做气泡（客户意见）：
  *              删除直角描边框、灰底方格与竖向连线；改 56 高、圆角 12、外阴影 11px；
  *              内边距 5/14/5/15（带四个声调时右 16），整宽 111（三等项：符号 11 +
@@ -150,7 +154,7 @@ public class KeyPopupView extends View {
         setClickable(false);
         setFocusable(false);
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(0, 0);
-        lp.gravity = Gravity.TOP | Gravity.LEFT;
+        lp.gravity = Gravity.TOP | Gravity.START;
         setLayoutParams(lp);
         applyColors();
         setVisibility(GONE);
@@ -164,8 +168,8 @@ public class KeyPopupView extends View {
     }
 
     private void applyColors() {
-        // 2026-11-09 新配色：气泡键帽跟随字符键（浅 #FFFFFF / 深 #606060）+ 11px 外阴影，无描边
-        bgPaint.setColor(dark ? 0xFF606060 : Color.WHITE);
+        // 2026-11-09 新配色：气泡键帽跟随字符键（2026-12-14 随键盘配色方案键帽色）+ 11px 外阴影，无描边
+        bgPaint.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardKeyCap(getContext(), dark));
         bgPaint.setShadowLayer(11 * d, 0, 0, dark ? 0xB0000000 : 0x36000000);
     }
 
@@ -196,11 +200,18 @@ public class KeyPopupView extends View {
         offX = left;
         offY = top;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) getLayoutParams();
-        lp.width = Math.max(1, (int) Math.ceil(right - left));
-        lp.height = Math.max(1, (int) Math.ceil(bottom - top));
-        lp.leftMargin = (int) left;
-        lp.topMargin = (int) top;
-        setLayoutParams(lp);
+        int w = Math.max(1, (int) Math.ceil(right - left));
+        int h = Math.max(1, (int) Math.ceil(bottom - top));
+        int ml = (int) left, mt = (int) top;
+        // 2026-12-15 跟手修复：手指滑动只改 hover 时几何并未变化，不再每次都 setLayoutParams
+        // （每次调用都会触发一次测量/布局，是滑动选择发滞、跟不上手指的主因之一）。
+        if (lp.width != w || lp.height != h || lp.leftMargin != ml || lp.topMargin != mt) {
+            lp.width = w;
+            lp.height = h;
+            lp.leftMargin = ml;
+            lp.topMargin = mt;
+            setLayoutParams(lp);
+        }
         // 从被长按的按键处"长"出来
         setPivotX(anchorX - offX);
         setPivotY(anchorY - offY);

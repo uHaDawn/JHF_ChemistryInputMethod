@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 大写键（Shift）触发后图标（2026-12-19 客户提供 SVG）：morphicons 缩小版向上箭头 + 底部横线
+     （16×16 viewBox，stroke 0.833 / round cap/join），大写开启时替换 ic_key_shift_up 显示。
+     绘制端用 drawBitmapIcon 按大写高亮色（accent）着色。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="16"
+    android:viewportHeight="16">
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="0.833"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M8.566,2.566 L12.528,6.528 C12.887,6.887 12.632,7.5 12.125,7.5 L11.55,7.5 C11.108,7.5 10.75,7.858 10.75,8.3 L10.75,9.7 C10.75,10.142 10.392,10.5 9.95,10.5 L6.05,10.5 C5.608,10.5 5.25,10.142 5.25,9.7 L5.25,8.3 C5.25,7.858 4.892,7.5 4.45,7.5 L3.875,7.5 C3.368,7.5 3.113,6.887 3.472,6.528 L7.434,2.566 C7.747,2.253 8.253,2.253 8.566,2.566 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF000000"
+        android:strokeWidth="0.833"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M5.25,13.5 L10.75,13.5" />
+</vector>

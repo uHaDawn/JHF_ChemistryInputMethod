@@ -1,0 +1,30 @@
+Miuix 组件与玻璃材质
+
+Miuix 是一套按小米澎湃 OS 设计语言（HyperOS / OS4）实现的 Compose Multiplatform
+组件库，本项目新页面（关于软件、空白笔记、界面模板、开发调试）的界面全部基于它构建。
+
+· 上游项目：Miuix（yukonga / compose-miuix-ui contributors）
+  https://github.com/compose-miuix-ui/miuix
+· 许可：Apache License 2.0（全文见「第三方许可」中的 Miuix 条目）
+· 使用方式：Gradle 依赖 top.yukonga.miuix.kmp:*:0.9.5-rc06，包括：
+  miuix-ui        基础组件（Scaffold、Card、SmallTitle、BasicComponent、TextButton）
+  miuix-preference 偏好组件（ArrowPreference、SwitchPreference、下拉选择）
+  miuix-icons-symbol 可变字重符号图标系统
+  miuix-glass     OS4 玻璃材质（GlassTopAppBar、GlassIconButton、GlassBottomSheet）
+  miuix-material  玻璃材质定义（样式、描边、投影、形状）
+  miuix-blur      背景采集与模糊（layerBackdrop / textureBlur / progressiveTextureBlur）
+  miuix-squircle  平滑圆角形状
+  miuix-shader    模糊与玻璃效果所需着色器工具
+
+· 玻璃模糊顶栏的实现要点：
+  1. 用 rememberLayerBackdrop() 创建采样源，在内容层挂 layerBackdrop(backdrop) 录制背景；
+  2. GlassTopAppBar 与录制层同级、采样同一 backdrop（玻璃表面须在录制范围之外，避免自采样）；
+  3. 不能使用「外层 backdrop 再包一层内容 backdrop」的双层结构——采样源被祖先捕获时，
+     Miuix 会跳过该次采样，表现为顶栏模糊静默失效；
+  4. 需显式传 progressiveBlur = true，否则顶栏只画 bandBrush 纯色渐变遮罩、不画模糊带；
+  5. 滚动状态由 isContentScrolled（通常取 listState.canScrollBackward）驱动。
+
+· 兼容性：miuix-blur 要求 Android 13（API 33）及以上；更低版本玻璃退化为不透明表面，
+  属上游文档声明的预期行为。项目在 AndroidManifest 中以 tools:overrideLibrary 放开该限制。
+
+本项目仅调用其公开 API，未修改 Miuix 源码。

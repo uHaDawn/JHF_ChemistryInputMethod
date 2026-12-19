@@ -412,11 +412,12 @@ def equation_with_marks(r, p, coeffs, cond, gas, precip):
 
 
 def all_entries():
-    """原有 112 条 + 分批扩充数据（reactions_extra / b2 ~ b6）。"""
+    """原有 112 条 + 分批扩充数据（reactions_extra / b2 ~ b6）+ 手册新增（reactions_book）。"""
     entries = list(reactions_raw)
     for name in ("reactions_extra", "reactions_b2", "reactions_b3",
                  "reactions_b4", "reactions_b5", "reactions_b6", "reactions_b7",
-                 "reactions_b8", "reactions_matrix", "reactions_b9"):
+                 "reactions_b8", "reactions_matrix", "reactions_b9",
+                 "reactions_book"):
         try:
             mod = __import__(name)
         except ImportError:

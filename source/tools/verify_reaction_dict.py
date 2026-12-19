@@ -56,8 +56,27 @@ def unpretty(s):
     return "".join(out)
 
 
+_RE_EQ = re.compile(r"\s=(?=\s|\()")
 _RE_NOTE = re.compile(r"\(([^()]*)\)$")
 _RE_CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+def split_equation(eq):
+    """定位「反应等号」，返回 (左, 右)；不含等号返回 None。
+
+    有机结构简式里的双键 `=` 两侧不带空格（CH2=CH2），反应等号统一写成
+    ` = ` 或 ` =(条件)`，只按带空格的等号切分才不会把双键当分隔符。
+    """
+    m = _RE_EQ.search(eq)
+    if m:
+        return eq[:m.start()], eq[m.end():]
+    if "⇌" in eq:
+        left, right = eq.split("⇌", 1)
+        return left, right
+    if "=" in eq:                       # 兜底：无空格的旧格式
+        left, right = eq.split("=", 1)
+        return left, right
+    return None
 
 
 def strip_note(formula):
@@ -101,10 +120,10 @@ def pretty_cond(cond):
 
 def parse_equation(eq, conditions=""):
     """拆 '左 = (条件) 右'（可逆反应亦支持 ⇌），返回 (左物种, 右物种, 系数) 或 None。"""
-    sep = "=" if "=" in eq else ("⇌" if "⇌" in eq else None)
-    if not sep:
+    sp = split_equation(eq)
+    if sp is None:
         return None
-    left, right = eq.split(sep, 1)
+    left, right = sp
     right = right.strip()
     # 条件括号：先按 conditions 精确匹配；conditions 里可能还带着已标注到反应物上的词
     # （如「浓硝酸,加热」只显示「(加热)」），再按“括号内是中文”兜底。
@@ -130,12 +149,14 @@ def check_format(text):
     """化学式格式：不允许 ASCII 原子数，不允许残留 ^ 电荷。
 
     条件括号（紧跟在等号后的 (点燃)/(MnO2,加热)）是文字说明，不参与检查。
+    切分时只认带空格的等号，避免把结构简式里的双键 `=`（CH2=CH2）切开。
     """
     problems = []
     if "^" in text:
         problems.append("残留 ASCII 电荷符号 ^")
-    text = re.sub(r'=\([^)]*\)', '=', text)
-    for item in re.split(r'\s*(?:=|⇌)\s*|\s*\+\s*', text):
+    text = re.sub(r'=\([^)]*\)', ' = ', text)
+    text = _RE_EQ.sub(' | ', text)
+    for item in re.split(r'\s\+\s|⇌|\s\|\s', text):
         if not item:
             continue
         if re.search(r'[A-Za-z)]\d', item):

@@ -94,7 +94,7 @@ public class NormalPinyinMatcher {
      */
     public List<String> match(String typedRaw, int limit) {
         List<String> out = new ArrayList<>();
-        String typed = typedRaw == null ? "" : typedRaw.toLowerCase().replaceAll("[^a-z]", "");
+        String typed = typedRaw == null ? "" : typedRaw.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z]", "");
         if (typed.isEmpty()) return out;
 
         int[] best = new int[words.length];

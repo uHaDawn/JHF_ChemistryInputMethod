@@ -37,7 +37,13 @@ import java.util.List;
  * 每行按「字符键」配色——浅色键帽 #FFFFFF + 下描边黑 20%，深色键帽 #606060 + 下描边纯黑，
  * 圆角 10，行内 17sp 文字（最多两行），右侧 14×14 删除 X；行间距 9。
  * 点条目上屏（面板保持打开，可连续粘贴多条），点 X 删除该条。
+ *
+ * 修改日志：
+ *   2026-12-14 键盘配色随方案：面板底色 / 条目卡片 / 删除键图标改走
+ *              ColorSchemePrefs.keyboardBackground / keyboardKeyCap / keyboardLabel
+ *              （无色 = 定稿值不变）。
  */
+@android.annotation.SuppressLint("ViewConstructor")
 public class ClipPanel extends FrameLayout {
 
     public interface Listener {
@@ -66,8 +72,8 @@ public class ClipPanel extends FrameLayout {
 
     public void setDark(boolean d) {
         dark = d;
-        // 与键盘底板同色（2026-11-09 新配色：浅 #E0E0E0 / 深 #252525）
-        setBackgroundColor(dark ? 0xFF252525 : 0xFFE0E0E0);
+        // 与键盘底板同色（2026-11-09 新配色；2026-12-14 随键盘配色方案，无色 = 定稿值）
+        setBackgroundColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardBackground(getContext(), dark));
     }
 
     public void setItems(List<String> data) {
@@ -110,24 +116,16 @@ public class ClipPanel extends FrameLayout {
         row.setGravity(Gravity.TOP);
         row.setPadding((int) (12 * d), (int) (14 * d), (int) (14 * d), (int) (16 * d));
 
-        // LayerDrawable：底层描边向下错 1px，上层键帽盖住，底缘露出 1px
-        // 字符键下描边：浅色 黑 20%（#33000000）/ 深色 纯黑
-        SmoothDrawable shadow = new SmoothDrawable();
-        shadow.setColor(dark ? 0xFF000000 : 0x33000000);
-        shadow.setCornerRadius(10 * d);
+        // 2026-12-15 客户要求：删除卡片阴影，只保留键帽本体
         SmoothDrawable card = new SmoothDrawable();
-        card.setColor(dark ? 0xFF606060 : Color.WHITE);
+        card.setColor(com.jhf.jiehuafa.ui.ColorSchemePrefs.keyboardChip(getContext(), dark));
         card.setCornerRadius(10 * d);
-        LayerDrawable bg = new LayerDrawable(new SmoothDrawable[]{shadow, card});
-        bg.setLayerInset(0, 0, (int) (1 * d), 0, 0);
-        bg.setLayerInset(1, 0, 0, 0, (int) (1 * d));
-        row.setBackground(bg);
+        row.setBackground(card);
 
         TextView tv = new TextView(ctx);
         tv.setText(text);
         tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 17);
         tv.setTextColor(dark ? 0xFFFFFFFF : 0xFF000000);
-        tv.setTypeface(tv.getTypeface(), android.graphics.Typeface.BOLD);
         tv.setMaxLines(2);
         tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(0,

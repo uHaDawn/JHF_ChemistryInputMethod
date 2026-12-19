@@ -1,24 +1,40 @@
 plugins {
     id 'com.android.application'
+    id 'org.jetbrains.kotlin.plugin.compose'
 }
 
 android {
     namespace 'com.jhf.jiehuafa'
-    compileSdk 36
+    // Miuix 0.9.x 的 AAR 元数据要求 minCompileSdk 37（37 代起为小版本模型：37.0）
+    compileSdk 37
+    compileSdkMinor 0
 
     defaultConfig {
         applicationId "com.jhf.jiehuafa"
         minSdk 24
         targetSdk 36
-        versionCode 23
-        versionName "1.1.0"
+        versionCode 25
+        versionName "1.2.0"
+        // 与 build.cmd 手工链一致：只打包 arm64-v8a 预置库
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    // 复用手工链同一 keystore，保证签名指纹不变、可覆盖安装
+    signingConfigs {
+        release {
+            storeFile file('../keystore/debug.jks')
+            storePassword 'android'
+            keyAlias 'jhf'
+            keyPassword 'android'
+        }
     }
 
     buildTypes {
         release {
-            // 2026-12-08：开启 R8 代码压缩与资源裁剪，减小交付包体积
-            minifyEnabled true
-            shrinkResources true
+            // 阶段1对齐 build.cmd：d8 --release 不做 R8，先验证迁移等价性
+            minifyEnabled false
+            shrinkResources false
+            signingConfig signingConfigs.release
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
     }
@@ -28,14 +44,66 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    // 阶段2：Compose + Miuix 混跑验证（仅新 Kotlin 页面使用，不影响既有 Java 界面）
+    buildFeatures {
+        compose true
+    }
+    // 内置 Kotlin 的 jvmTarget 默认跟随 compileOptions.targetCompatibility（17），无需 kotlinOptions
+
+    sourceSets {
+        main {
+            // 手工链用 zip_insert 把 prebuilt/arm64-v8a/*.so 塞进 lib/，这里交给 AGP
+            jniLibs.srcDirs = ['../../prebuilt']
+        }
+    }
+
     // 与 AndroidManifest 的 extractNativeLibs="true" 保持一致，消除 AGP 打包警告
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            // 智能联想（2026-12-15）：onnxruntime-android AAR 与 prebuilt 各带一份
+            // libonnxruntime.so（同为 1.28.0），pickFirst 去重避免 "2 files found" 报错；
+            // AAR 额外提供 libonnxruntime4j_jni.so（Java 绑定），prebuilt 无，正常合入。
+            pickFirsts += ['**/libonnxruntime.so', '**/libc++_shared.so']
         }
     }
 }
 
-// 纯 framework API 实现，无第三方依赖
 dependencies {
+    // Gradle 链用 Maven 坐标替代 libs/ 本地 jar（避免与 Compose 传递依赖的
+    // androidx.annotation 等重复类冲突）；build.cmd 手工链仍走 libs/*.jar
+    implementation 'androidx.dynamicanimation:dynamicanimation:1.0.0'
+    // MiuixDemoActivity 需要 ComponentActivity（Miuix 不传递提供）
+    implementation 'androidx.activity:activity:1.10.1'
+    // 阶段2：Miuix 0.9.5-rc06（Compose 1.12 代际，需 AGP 9.1 + Gradle 9.3.1 + compileSdk 37.0）
+    // 不含 miuix-blur，其要求 minSdk 33
+    implementation 'top.yukonga.miuix.kmp:miuix-ui-android:0.9.5-rc06'
+    implementation 'top.yukonga.miuix.kmp:miuix-preference-android:0.9.5-rc06'
+    // 最新标准图标：miuix-icons-symbol 可变字重符号系统（替代旧 miuix-icons 的 extended.Back）
+    implementation 'top.yukonga.miuix.kmp:miuix-icons-symbol-android:0.9.5-rc06'
+    // OS4 玻璃材质：GlassTopAppBar（渐变透明度遮罩吸顶栏）+ GlassIconButton（悬浮气泡返回键）
+    // 传递引入 miuix-material/miuix-blur；blur 声明 minSdk 33，清单已 tools:overrideLibrary，
+    // Android 13 以下玻璃退化为不透明表面（文档预期行为）
+    implementation 'top.yukonga.miuix.kmp:miuix-glass-android:0.9.5-rc06'
+    // Miuix 玻璃浮层的 NavigationBackHandler 需要 LocalNavigationEventDispatcherOwner；
+    // 普通 ComposeView.setContent 不自动提供，显式引入以便在首页手动桥接系统返回（版本同 Miuix 要求）
+    implementation 'androidx.navigationevent:navigationevent-compose-android:1.2.0'
+    // MD3 配色方案生成（2026-12-14）：Miuix ThemeController 内部同款取色库，
+    // miuix-ui 仅 runtime 引入，键面 Java 侧取 primary/派生色需编译期可见
+    implementation 'com.materialkolor:material-color-utilities-android:6.1.0'
+    // 智能联想（2026-12-15）：官方 ONNX Runtime Android，提供 Java 绑定（ai.onnxruntime）
+    // + libonnxruntime4j_jni.so；native libonnxruntime.so 复用 prebuilt 已有 1.28.0，体积不增
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.28.0'
+    // 联想推理后台执行：Compose 已传递引入，此处显式声明确保 IME（非 Compose）模块可见
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
 }
+
+// assembleRelease 后自动把产物复制到 delivery/ApkKt，命名为 JHFcime<versionName>.apk
+def apkVersion = android.defaultConfig.versionName
+tasks.register('copyReleaseApk', Copy) {
+    from layout.buildDirectory.file("outputs/apk/release/app-release.apk")
+    into rootProject.file('../ApkKt')
+    rename { "JHFcime${apkVersion}.apk" }
+}
+tasks.named('copyReleaseApk') { }
+tasks.matching { it.name == 'assembleRelease' }.all { finalizedBy 'copyReleaseApk' }

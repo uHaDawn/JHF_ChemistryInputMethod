@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 小人图标（Figma 349-172 作者卡右上装饰）：原始 viewBox 112x167。
+     fillColor 置白，实际颜色由 Compose 侧 tint：浅色 #E4E9F3 / 深色 #121825。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="112dp"
+    android:height="167dp"
+    android:viewportWidth="112"
+    android:viewportHeight="167">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M89.9446,167 H59.561 L34.9989,142.105 L24.4677,167 H0 L17.8051,124.911 H48.361 L66.9703,143.772 V77.6165 H89.9446 V167 Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M78.3426,0 C96.9311,0 112,14.8422 112,33.1511 C112,51.4599 96.9311,66.3022 78.3426,66.3022 C59.7541,66.3022 44.6851,51.4599 44.6851,33.1511 C44.6851,14.8422 59.7541,0 78.3426,0 Z M78.3426,18.103 C69.9048,18.103 63.0646,24.8402 63.0646,33.1511 C63.0646,41.4619 69.9048,48.1992 78.3426,48.1992 C86.7803,48.1992 93.6205,41.4619 93.6205,33.1511 C93.6205,24.8402 86.7803,18.103 78.3426,18.103 Z" />
+</vector>

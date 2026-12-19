@@ -27,6 +27,10 @@ import android.view.WindowInsetsController;
  * 2026-12-08 系统栏迁移（targetSdk 36）：新增 WindowInsetsController 统一入口，
  *            替换直接写 SYSTEM_UI_FLAG 的调用；系统栏配色在 API 35+ 已废弃且无效，
  *            改为只在低版本设置，高版本由页面自绘背景（edge-to-edge）。
+ * 2026-12-14 修复空白笔记/界面模板启动崩溃：API 30+ 分支取 InsetsController 前先
+ *            getDecorView() 强制安装窗口内容——vivo Android 15 的
+ *            PhoneWindow.getInsetsController() 不解引用判空，setContentView 之前
+ *            调用直接 NPE（NoteActivity/TemplatePreviewActivity 均命中）。
  */
 public final class UiStyle {
 
@@ -50,6 +54,10 @@ public final class UiStyle {
     public static void setStatusBarIconLight(Window w, boolean light) {
         if (w == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
+            // 12-14 修复：部分 ROM（vivo Android 15）的 PhoneWindow.getInsetsController()
+            // 直接解引用 mDecor，setContentView 之前调用即 NPE（空白笔记/界面模板崩溃）。
+            // 先 getDecorView() 强制安装窗口内容，既防崩又保证设置生效。
+            w.getDecorView();
             WindowInsetsController c = w.getInsetsController();
             if (c == null) return;
             c.setSystemBarsAppearance(
@@ -57,7 +65,6 @@ public final class UiStyle {
                     WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
             return;
         }
-        if (Build.VERSION.SDK_INT < 23) return;
         View decor = w.getDecorView();
         if (decor == null) return;
         int flags = decor.getSystemUiVisibility();
@@ -71,6 +78,8 @@ public final class UiStyle {
     public static void setNavigationBarIconLight(Window w, boolean light) {
         if (w == null) return;
         if (Build.VERSION.SDK_INT >= 30) {
+            // 同 setStatusBarIconLight：先确保 DecorView 已安装，防 setContentView 前取控制器 NPE。
+            w.getDecorView();
             WindowInsetsController c = w.getInsetsController();
             if (c == null) return;
             c.setSystemBarsAppearance(
@@ -120,14 +129,18 @@ public final class UiStyle {
         if (Build.VERSION.SDK_INT >= 29) w.setNavigationBarContrastEnforced(false);
     }
 
-    /** 状态栏高度（edge-to-edge 下给内容让位用）。 */
+    /** 状态栏高度（edge-to-edge 下给内容让位用）。
+     *  系统没有公开状态栏高度的 API，只能按资源名取；取不到时回退 24dp。 */
+    @android.annotation.SuppressLint({"InternalInsetResource", "DiscouragedApi"})
     public static int statusBarHeight(Context c) {
         int id = c.getResources().getIdentifier("status_bar_height", "dimen", "android");
         int h = id > 0 ? c.getResources().getDimensionPixelSize(id) : 0;
         return h > 0 ? h : dp(c, 24);
     }
 
-    /** 导航栏高度（edge-to-edge 下给内容让位用）。 */
+    /** 导航栏高度（edge-to-edge 下给内容让位用）。
+     *  同上，系统无公开 API，按资源名取；取不到时回退 48dp。 */
+    @android.annotation.SuppressLint({"InternalInsetResource", "DiscouragedApi"})
     public static int navigationBarHeight(Context c) {
         int id = c.getResources().getIdentifier("navigation_bar_height", "dimen", "android");
         int h = id > 0 ? c.getResources().getDimensionPixelSize(id) : 0;

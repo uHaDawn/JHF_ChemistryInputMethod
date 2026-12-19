@@ -19,6 +19,10 @@ import java.util.List;
  *
  * 2026-11-03：加入 Capsule（Kyant0，Apache License 2.0）。应用内所有圆角
  * 使用该项目提供的 G2 连续圆角算法（Java 移植见 SmoothCorners）。
+ *
+ * 2026-12-14：加入 Miuix 及 Compose 相关技术栈（均为 Apache License 2.0）——
+ * Miuix 组件与玻璃材质、Jetpack Compose / Compose Multiplatform、Kotlin 标准库、
+ * Material Color Utilities、AndroidX Navigation Event，对应新 Kotlin 页面。
  */
 public final class ThirdParty {
 
@@ -44,7 +48,7 @@ public final class ThirdParty {
     /** 第三方许可清单（209-105）：每项可看许可证全文 + 项目地址。 */
     public static List<Item> licenses() {
         List<Item> list = new ArrayList<>();
-        list.add(new Item("接化发 · 化学输入法 v1.1.0", "哈潚",
+        list.add(new Item("接化发 · 化学输入法 v1.2.0", "哈潚",
                 "GNU GPL v3", "licenses/gpl-3.0.txt",
                 "https://github.com/uHaDawn/JHF_ChemistryInputMethod", "查看许可证全文"));
         list.add(new Item("CyIME（Xime 派生）v1.0", "Cyletix",
@@ -59,6 +63,23 @@ public final class ThirdParty {
         list.add(new Item("Capsule（G2 连续圆角）", "Kyant0",
                 "Apache License 2.0", "licenses/apache-2.0.txt",
                 "https://github.com/Kyant0/Capsule", "查看许可证全文"));
+        list.add(new Item("Miuix v0.9.5-rc06", "yukonga / compose-miuix-ui contributors",
+                "Apache License 2.0", "licenses/apache-2.0.txt",
+                "https://github.com/compose-miuix-ui/miuix", "查看许可证全文"));
+        list.add(new Item("Jetpack Compose / Compose Multiplatform 1.13", "JetBrains、Google",
+                "Apache License 2.0", "licenses/apache-2.0.txt",
+                "https://github.com/JetBrains/compose-multiplatform", "查看许可证全文"));
+        list.add(new Item("Kotlin 标准库 v2.5", "JetBrains",
+                "Apache License 2.0", "licenses/apache-2.0.txt",
+                "https://github.com/JetBrains/kotlin", "查看许可证全文"));
+        list.add(new Item("Material Color Utilities v6.1", "Google",
+                "Apache License 2.0", "licenses/apache-2.0.txt",
+                "https://github.com/material-foundation/material-color-utilities",
+                "查看许可证全文"));
+        list.add(new Item("AndroidX Navigation Event v1.2", "Google",
+                "Apache License 2.0", "licenses/apache-2.0.txt",
+                "https://developer.android.com/jetpack/androidx/releases/navigationevent",
+                "查看许可证全文"));
         list.add(new Item("Android 拼音词库", "Android Open Source Project",
                 "Apache License 2.0", "licenses/apache-2.0.txt",
                 "https://android.googlesource.com/platform/packages/inputmethods/PinyinIME/",
@@ -105,6 +126,12 @@ public final class ThirdParty {
         list.add(new Item("G2 连续圆角（Capsule）", "Kyant0",
                 "组件文档", "docs/component-capsule.txt",
                 "https://github.com/Kyant0/Capsule", "查看文档"));
+        list.add(new Item("Miuix 组件与玻璃材质", "yukonga / compose-miuix-ui contributors",
+                "组件文档", "docs/component-miuix.txt",
+                "https://github.com/compose-miuix-ui/miuix", "查看文档"));
+        list.add(new Item("Compose 声明式界面", "JetBrains、Google",
+                "组件文档", "docs/component-compose.txt",
+                "https://github.com/JetBrains/compose-multiplatform", "查看文档"));
         return list;
     }
 

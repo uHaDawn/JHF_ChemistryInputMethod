@@ -100,15 +100,28 @@ def _parse_group(s, i, counts):
     return i
 
 
+_RE_CHARGE_CARET = re.compile(r'\^(\d*)([+-])')
+_RE_CHARGE_TAIL = re.compile(r'(\d*)([+-])$')
+
+
+def _charge_sup(m):
+    return _sup(m.group(1)) + ('⁺' if m.group(2) == '+' else '⁻')
+
+
 def pretty_formula(formula):
-    """把 ASCII 化学式转成显示串（数字→下标，^电荷→上标）。
+    """把 ASCII 化学式转成显示串（数字→下标，电荷→上标）。
+
+    电荷与碳链连接符 `-` 必须区分：
+      - 含 `^` 时只把 `^n±` 转上标，其余 `-` 是碳链/取代基连接符，原样保留
+        （CH3-CH2-OH → CH₃-CH₂-OH、CH3-CH2-O^- → CH₃-CH₂-O⁻）；
+      - 不含 `^` 的历史写法，只有式末的 `±` 才是电荷（H+ → H⁺、OH- → OH⁻），
+        式中的 `-` 一律当连接符。
 
     水合物 `·` 后面的数字是结晶水系数，保持正体（如 CuSO₄·5H₂O、
     Na₂CO₃·10H₂O），只有元素后的原子数才转下标。
     """
     s = formula
-    # 电荷：^2+ → ²⁺
-    s = re.sub(r'\^?(\d*)([+-])', lambda m: _sup(m.group(1)) + ('⁺' if m.group(2) == '+' else '⁻'), s)
+    s = (_RE_CHARGE_CARET if '^' in s else _RE_CHARGE_TAIL).sub(_charge_sup, s)
     # 按水合物分隔符分段：第一段全部下标化；后续段开头的系数数字保持正体
     parts = s.split('·')
     out = []

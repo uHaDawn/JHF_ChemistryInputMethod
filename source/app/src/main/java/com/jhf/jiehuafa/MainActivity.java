@@ -10,6 +10,17 @@
  *
  * 你应已随本程序收到一份 GNU 通用公共许可证副本；如果没有，请见
  * <https://www.gnu.org/licenses/>。
+ *
+ * 修改日志：
+ *   2026-12-17 首页「点击唤起键盘」改为跳转空白笔记页 NoteActivity（页面进入即聚焦
+ *              输入框并自动唤起键盘），不再在首页聚焦隐藏输入框弹键盘；删除配套的
+ *              trialInput / addTrialInput / showSystemKeyboard 死代码与 EditText import。
+ *   2026-12-15 功能页新增「英文单词后补全空格」开关：MainSettingsState 加 englishSpace 字段；
+ *              mountHomeCompose 透传 onEnglishSpaceToggle 回调；loadPrefs / savePrefs 读写
+ *              prefs 键 english_space_after_word（默认关闭）；buildRoundUi 同步 uiState。
+ *   2026-12-15 智能联想（A 方案）：mountHomeCompose 透传 onModelSettings /
+ *              onModelPromptDownload / onModelPromptDismiss 回调；buildRoundUi 末尾
+ *              首次安装/升级检测 AssociationPrefs.shouldPromptDownload → 弹引导弹层。
  */
 package com.jhf.jiehuafa;
 
@@ -33,18 +44,16 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.LayerDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
-import android.window.BackEvent;
-import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import android.view.inputmethod.InputMethodManager;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -54,6 +63,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.jhf.jiehuafa.ime.ChemKeyboardView;
+import com.jhf.jiehuafa.ui.MainSettingsScreenKt;
+import com.jhf.jiehuafa.ui.MainSettingsState;
+
+import androidx.activity.ComponentActivity;
+import androidx.compose.ui.platform.ComposeView;
+
+import kotlin.Unit;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -159,13 +175,25 @@ import java.util.List;
  *              返回预览：浮层打开时注册 OnBackAnimationCallback，浮层跟手滑出、松手再关闭；
  *              操作引导面板同样纳入返回预览，返回优先收起引导；
  *              浮层全部关闭后注销回调，把页面返回交还系统播放原生预测性返回动画。
+ *   2026-12-13 操作引导迁移为 Miuix GlassDialog 玻璃弹窗（Compose 侧），
+ *              删除 Java 自绘 GuidePanel；显隐由 uiState.guideVisible 驱动，
+ *              系统栏压暗在抽屉离场动画结束后恢复；返回由玻璃抽屉自行处理，
+ *              handleBack 仅保留低版本兜底。
+ *   2026-12-13 切换深浅色闪退修复：applyMode 的 restyleAll 延迟 450ms 执行，
+ *              避开玻璃气泡离场动画播放中主题重组重建采样层导致的渲染崩溃。
+ *   2026-12-13 「关于软件」并入主页：删除首页关于卡片入口，主页底部加 Miuix 官方
+ *              GlassNavigationBar 悬浮底栏（主页/关于两档，同级整页平移切换）；
+ *              关于页交互（QQ 深链 / 网页弹层 / 作者 / 工作室 / 许可清单 / 组件 / GitHub /
+ *              长按调试）自 AboutActivity 移植，aboutState 随 restyleAll 同步深浅色与图标。
+ *   2026-12-14 配色方案接线：显示卡片「配色」行跳转 ColorActivity 二级页；
+ *              uiState/aboutState 同步 appColorIndex，restyleAll 的 Compose 整树
+ *              重建条件扩展为深浅色或应用配色变化；mainBackgroundColor 改带 Context
+ *              读所选方案 surface；页面背景与系统栏底色随配色刷新。
  */
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
 
     static final String[] THEME_NAMES = {"AgBr", "KMnO₄", "CuCl₂", "Fe₂O₃", "自动"};
     static final String[] THEME_IDS = {"agbr", "kmno4", "cucl2", "fe2o3", ChemKeyboardView.THEME_AUTO};
-    /** 主题选择浮层里的显示顺序（设计稿 8a653cd5）。 */
-    static final int[] PICKER_ORDER = {3, 2, 1, 0, 4};
     /** 键盘布局浮层里的显示顺序：平铺 → 悬浮 → 分离（常量值不变，避免旧偏好错位）。 */
     static final int[] KB_ORDER = {ChemKeyboardView.LAYOUT_FULL, ChemKeyboardView.LAYOUT_FLOAT,
             ChemKeyboardView.LAYOUT_SPLIT};
@@ -180,8 +208,25 @@ public class MainActivity extends Activity {
     private boolean followSystem = false;
     /** 按键触感反馈开关（2026-10-26，与输入法共用 prefs 键 haptic）。 */
     private boolean haptic = true;
+    /** 底栏风格开关（2026-12-13，prefs 键 glass_nav）：true 玻璃悬浮岛 / false 澎湃OS3 普通底栏。 */
+    private boolean glassNav = true;
+    /** 英文单词后补全空格开关（2026-12-15，prefs 键 english_space_after_word，默认关闭）。 */
+    private boolean englishSpace = false;
 
     private ScrollView scroll;
+    /** 阶段3 第一步：Miuix Compose 首页（替换圆润静态设置区，与 Java 浮层混跑）。 */
+    private ComposeView composeHome;
+    private MainSettingsState uiState;
+    /** 关于软件页状态（2026-12-13 并入主页悬浮底栏同级切换，与 AboutActivity 同源）。 */
+    private com.jhf.jiehuafa.ui.AboutUiState aboutState;
+    /** 关于页链接常量（自 AboutActivity 移植）。 */
+    private static final String QQ_GROUP_URL = "https://qm.qq.com/q/6qnVMKTrz2";
+    private static final String DOC_URL =
+            "https://my.feishu.cn/docx/PHNfdxuEYoLYJpx0IXUcMurD6id?from=from_copylink";
+    private static final String QQ_PACKAGE = "com.tencent.mobileqq";
+    private static final String AUTHOR_URL = "https://github.com/uHaDawn";
+    private static final String REPO_URL = "https://github.com/uHaDawn/JHF_ChemistryInputMethod";
+    private static final String STUDIO_URL = "https://github.com/Yinqiu100102/HAGo-HTML";
     private FrameLayout headCard, themeBar, modeCard, hapticCard, kbLayoutCard;
     private TextView hapticLabel;
     private SwitchView hapticSwitch;
@@ -195,60 +240,68 @@ public class MainActivity extends Activity {
     /** 品牌标题：必须持有引用，深浅色切换时要跟着刷新（漏刷会白底白字/黑底黑字直接消失）。 */
     private TextView brandTitle, brandSub;
     private ImageView headIcon;
-    /** 隐藏的真实输入框：点「点击唤起键盘」时聚焦它，由系统输入法真正弹出（2026-11-01）。 */
-    private EditText trialInput;
     /** 键盘模式（2026-10-31）：0 化学 / 1 普通，与输入法共用 prefs 键 kb_mode。 */
     private int kbMode = ChemKeyboardView.MODE_CHEM;
-    private GuidePanel guide;
+
     /** 壁纸换了要立刻丢掉「自动」主题的旧色并重刷（客户 2026-10-25 反馈自动模式不生效）。 */
     private BroadcastReceiver wallpaperReceiver;
 
-    /** 主题选择浮层（点击「当前主题」条弹出，背景模糊）。竖排列表，对齐设计稿 8a653cd5。 */
-    private FrameLayout wrap, pickerLayer;
-    private LinearLayout pickerPanel, pickerHeader;
-    private TextView pickerHeaderLabel, pickerClose;
-    private final List<FrameLayout> pickerRowBoxes = new ArrayList<>();
-    private final List<TextView> pickerRowLabels = new ArrayList<>();
-    private final List<CheckView> pickerRowChecks = new ArrayList<>();
-
-    /** 键盘布局选择浮层（2026-10-28：与主题浮层同款气泡框，点「键盘布局」卡弹出）。 */
-    private FrameLayout kbPickerLayer;
-    private LinearLayout kbPickerPanel, kbPickerHeader;
-    private TextView kbPickerHeaderLabel, kbPickerClose;
-    private final List<FrameLayout> kbRowBoxes = new ArrayList<>();
-    private final List<TextView> kbRowLabels = new ArrayList<>();
-    private final List<CheckView> kbRowChecks = new ArrayList<>();
-
-    /** 深浅色选择浮层（2026-10-28：与主题/键盘布局同款气泡框，点「浅色/深色」卡弹出）。 */
-    private FrameLayout modePickerLayer;
-    private LinearLayout modePickerPanel, modePickerHeader;
-    private TextView modePickerHeaderLabel, modePickerClose;
-    private final List<FrameLayout> modeRowBoxes = new ArrayList<>();
-    private final List<TextView> modeRowLabels = new ArrayList<>();
-    private final List<CheckView> modeRowChecks = new ArrayList<>();
+    /** 根容器：Compose 首页 + 试用输入叠层。三套 Java 气泡浮层已删（2026-12-13，深浅色迁 Miuix 玻璃下拉）。 */
+    private FrameLayout wrap;
     private final List<TextView> sectionTexts = new ArrayList<>();
 
     private int cBg, cCard, cText, cSub;
 
     // ---------- 首页控件引用（圆润版面 Figma 129-1780） ----------
     /** 圆润首页专用引用（restyleAll 里全部做空判断）。 */
-    private FrameLayout roundHeadCard, roundAboutCard;
+    private FrameLayout roundHeadCard, roundAboutCard, roundTemplateCard;
     private LinearLayout roundAppearCard, roundModeRow;
-    private TextView roundBrandTitle, roundBrandSub, roundAboutValue;
+    private TextView roundBrandTitle, roundBrandSub, roundAboutValue, roundTemplateValue;
     private TextView roundModeValue;
     private SwitchView roundHapticSwitch;
     /** 圆润首页「键盘试用输入框」卡（378×48 圆角30，点击唤起系统输入法）。 */
     private FrameLayout roundTrialCard;
     /** API 33+ 的返回回调持有者（低版本为 null）。 */
     private Object backCallback;
-    /** 当前是否注册了带手势进度的动画回调（API 34+ 且浮层打开时）。 */
-    private boolean backAnimated;
-    /** 返回预览期间跟手的浮层面板。 */
-    private View backPreviewPanel;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 【隔离包 2026-12-13】崩溃自诊断：Java 异常落盘，下次启动 toast 上报首行+关键栈，
+        // 免 logcat。若闪退后重启没有任何「崩溃诊断」提示 = native 渲染层崩溃。
+        try {
+            final android.content.SharedPreferences cd =
+                    getSharedPreferences("crashdiag", MODE_PRIVATE);
+            String last = cd.getString("last", null);
+            long ts = cd.getLong("time", 0);
+            if (last != null && System.currentTimeMillis() - ts < 10 * 60 * 1000L) {
+                Toast.makeText(this, "崩溃诊断: " + last, Toast.LENGTH_LONG).show();
+            }
+            cd.edit().remove("last").remove("time").apply();
+            final Thread.UncaughtExceptionHandler prev =
+                    Thread.getDefaultUncaughtExceptionHandler();
+            Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                try {
+                    StringBuilder sb = new StringBuilder();
+                    sb.append(t.getName()).append(" | ").append(e);
+                    StackTraceElement[] st = e.getStackTrace();
+                    for (int i = 0; i < Math.min(6, st.length); i++) {
+                        sb.append(" << ").append(st[i]);
+                    }
+                    Throwable c = e.getCause();
+                    if (c != null) sb.append(" << cause ").append(c);
+                    // 崩溃处理器里必须用 commit 同步落盘：进程即将终止，apply 的异步写可能丢失
+                    @android.annotation.SuppressLint("ApplySharedPref")
+                    SharedPreferences.Editor ed = cd.edit();
+                    //noinspection ApplySharedPref
+                    ed.putString("last", sb.toString())
+                            .putLong("time", System.currentTimeMillis()).commit();
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) prev.uncaughtException(t, e);
+            });
+        } catch (Throwable ignored) {
+        }
         try {
             // 「自动」主题要先解析系统壁纸色，下面所有取色都依赖它
             ChemKeyboardView.resolveAutoColors(this);
@@ -269,7 +322,6 @@ public class MainActivity extends Activity {
             } else {
                 registerReceiver(wallpaperReceiver, new IntentFilter(Intent.ACTION_WALLPAPER_CHANGED));
             }
-            setupBackCallback();
         } catch (Throwable e) {
             ErrorActivity.launch(this, e);
         }
@@ -282,238 +334,173 @@ public class MainActivity extends Activity {
 
     // ---------- 圆润首页（Figma 129-1780 2026-10-31 版，402 宽基准，全部尺寸按 dp 自适应） ----------
     private void buildRoundUi() {
-        scroll = new ScrollView(this);
-        scroll.setBackgroundColor(cBg);
-        scroll.setFillViewport(true);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(0, dp(28), 0, dp(24));   // 设计稿 padding-top 28，底部留滚动余量
-        scroll.addView(root);
-
-        // ---- 顶栏 62 高：logo 62×62（2026-11-07 去掉原来的白卡与描边，图标自带圆角，不再套一圈白边）----
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setPadding(dp(27), 0, dp(13), 0); // 设计稿左右 27/13
-
-        FrameLayout logoCard = new FrameLayout(this);
-        roundHeadCard = logoCard;
-        logoCard.setBackground(null);
-        ImageView icon = new ImageView(this);
-        icon.setImageDrawable(buildLogo());
-        headIcon = icon;
-        AppIcon.stroke(icon, 62, darkMode);   // 细描边 G2 圆角（2026-11-07）
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(62), dp(62));
-        iconLp.setMargins(0, 0, 0, 0); // 图标直接铺满 62dp 顶栏高度
-        logoCard.addView(icon, iconLp);
-        header.addView(logoCard, new LinearLayout.LayoutParams(dp(62), dp(62)));
-
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        colLp.leftMargin = dp(13);
-        colLp.topMargin = dp(9);                // 设计稿文字列 margin-top 9
-        header.addView(titleCol, colLp);
-
-        TextView brand = new TextView(this);
-        SpannableStringBuilder brandText = new SpannableStringBuilder("接化发输入法");
-        brandText.setSpan(new StyleSpan(Typeface.BOLD), 0, 3, Spannable.SPAN_INCLUSIVE_EXCLUSIVE);
-        brand.setText(brandText);
-        brand.setTextSize(20);
-        brand.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        brand.setTextColor(cText);
-        brand.setIncludeFontPadding(false);
-        roundBrandTitle = brand;
-        titleCol.addView(brand, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(27)));
-
-        TextView sub = new TextView(this);
-        sub.setText("你的化学学习利器");
-        sub.setTextSize(13);
-        sub.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        sub.setTextColor(0xFF091F26);
-        sub.setIncludeFontPadding(false);
-        roundBrandSub = sub;
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(27));
-        subLp.leftMargin = dp(1);               // 设计稿 text4 margin-left 1
-        titleCol.addView(sub, subLp);
-
-        root.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(62)));
-
-        // ---- 「应用信息」组头 12sp #949FAB（上 5、左 28）----
-        root.addView(roundGroupLabel("应用信息", 5));
-
-        // ---- 关于软件行 378×60 圆角22（上 6、左11/右13，内边距 19/31/19/16）----
-        roundAboutCard = new FrameLayout(this);
-        roundAboutCard.setBackground(roundWhiteCard(dp(22)));
-        TextView aboutLabel = new TextView(this);
-        aboutLabel.setText("关于软件");
-        aboutLabel.setTextSize(17);
-        aboutLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        aboutLabel.setTextColor(cText);
-        FrameLayout.LayoutParams alLp = new FrameLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(22));
-        alLp.gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT;
-        alLp.leftMargin = dp(16);
-        roundAboutCard.addView(aboutLabel, alLp);
-
-        roundAboutValue = new TextView(this);
-        roundAboutValue.setText(appVersion());
-        roundAboutValue.setTextSize(15);
-        roundAboutValue.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        roundAboutValue.setTextColor(0xFF9F9F9F);
-        roundAboutValue.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
-        FrameLayout.LayoutParams avLp = new FrameLayout.LayoutParams(dp(65), dp(22));
-        avLp.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-        avLp.rightMargin = dp(31);              // 设计稿值右缘 347（卡右 378）
-        roundAboutCard.addView(roundAboutValue, avLp);
-
-        ImageView aboutArrow = new ImageView(this);
-        aboutArrow.setImageResource(R.drawable.ic_chevron_12);
-        aboutArrow.setRotation(-90f);           // 设计稿 vector 旋转 -90°：指向右
-        aboutArrow.setColorFilter(roundArrowColor());
-        FrameLayout.LayoutParams aaR = new FrameLayout.LayoutParams(dp(12), dp(6));
-        aaR.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-        aaR.rightMargin = dp(11);               // 设计稿箭头 355..367
-        roundAboutCard.addView(aboutArrow, aaR);
-        roundAboutCard.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(this, AboutActivity.class));
-            } catch (Throwable e) {
-                ErrorActivity.launch(this, e);
-            }
-        });
-        LinearLayout.LayoutParams aboutLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(60));
-        aboutLp.setMargins(dp(11), dp(6), dp(13), 0);
-        root.addView(roundAboutCard, aboutLp);
-
-        // ---- 「通用」组头 12sp #949FAB（上 6、左 28）----
-        root.addView(roundGroupLabel("通用", 6));
-
-        // ---- 外观白卡 378×174 圆角22（上 7、左12/右12，内边距 17/15/18/15）----
-        roundAppearCard = new LinearLayout(this);
-        roundAppearCard.setOrientation(LinearLayout.VERTICAL);
-        roundAppearCard.setPadding(dp(15), dp(17), dp(15), dp(18));
-        roundAppearCard.setBackground(roundWhiteCard(dp(22)));
-        roundAppearCard.setClipChildren(false);
-        roundAppearCard.setClipToPadding(false);
-
-        // 行1 浅色模式（17sp + 71 宽「切换」15sp + 12×6 箭头）→ 深浅色浮层
-        roundModeRow = roundRow("浅色模式", roundModeValue = valueText(), true);
-        roundModeRow.setOnClickListener(v -> showModePicker());
-        roundAppearCard.addView(roundModeRow,
-                new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(22)));
-
-        // 行2 触感反馈 + 圆润开关 50×28（轨道 #2E73F3、白圆 22、内缩 3）
-        // 2026-11-03 删除「界面风格」行，触感反馈上移一行。
-        LinearLayout hapticRow = new LinearLayout(this);
-        hapticRow.setOrientation(LinearLayout.HORIZONTAL);
-        hapticRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView hapticText = new TextView(this);
-        hapticText.setText("触感反馈");
-        hapticText.setTextSize(17);
-        hapticText.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        hapticText.setTextColor(cText);
-        // TextView 内部默认 TOP，不设 CENTER_VERTICAL 时字形墨迹会压在行顶；
-        // 右侧开关轨道铺满整行（SwitchView 圆形模式 track = 全高），两者中心对不上。
-        hapticText.setGravity(Gravity.CENTER_VERTICAL);
-        hapticRow.addView(hapticText, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        roundHapticSwitch = new SwitchView(this);
-        roundHapticSwitch.setRound(true);
-        roundHapticSwitch.setStyle(UiStyle.ACCENT, darkMode);
-        roundHapticSwitch.setChecked(haptic);
-        hapticRow.addView(roundHapticSwitch, new LinearLayout.LayoutParams(dp(50), dp(28)));
-        hapticRow.setOnClickListener(v -> {
-            haptic = !haptic;
-            roundHapticSwitch.setChecked(haptic);
-            savePrefs();
-            toast(haptic ? "触感反馈已开启" : "触感反馈已关闭");
-        });
-        LinearLayout.LayoutParams hapticLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(28));
-        hapticLp.topMargin = dp(35);            // 两行间距与设计稿一致（行1 底 39 → 行2 顶 74）
-        roundAppearCard.addView(hapticRow, hapticLp);
-
-        // 白卡高度按剩余两行重算：上 17 + 行1 22 + 间距 35 + 行2 28 + 下 18 = 120
-        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(120));
-        cardLp.setMargins(dp(12), dp(7), dp(12), 0);
-        root.addView(roundAppearCard, cardLp);
-
-        // ---- 「键盘试用输入框」组头（上 6、左 28）+ 378×48 圆角30 卡（上 8、左12/右12）----
-        root.addView(roundGroupLabel("键盘试用输入框", 6));
-        roundTrialCard = new FrameLayout(this);
-        // 设计稿 129-1780：2dp 青蓝横向渐变描边（#2B73DB→#00B4E8），内层卡片色圆角 28
-        roundTrialCard.setBackground(roundTrialBg(cCard));
-        TextView trialLabel = new TextView(this);
-        trialLabel.setText("点击唤起键盘");
-        trialLabel.setTextSize(16);
-        trialLabel.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        trialLabel.setTextColor(cText);
-        trialLabel.setIncludeFontPadding(false);
-        // 外层 LayoutParams 的 CENTER_VERTICAL 只管视图盒；TextView 内部默认 TOP，
-        // 字形墨迹会偏高约 5dp，必须内部也居中才是真正的上下居中。
-        trialLabel.setGravity(Gravity.CENTER_VERTICAL);
-        FrameLayout.LayoutParams tlLp = new FrameLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(26));
-        tlLp.gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT;
-        tlLp.leftMargin = dp(21);               // 设计稿卡内左内边距 21
-        roundTrialCard.addView(trialLabel, tlLp);
-        ImageView trialArrow = new ImageView(this);
-        trialArrow.setImageResource(R.drawable.ic_chevron_12);
-        trialArrow.setRotation(-90f);           // 指向右
-        trialArrow.setColorFilter(roundArrowColor());
-        FrameLayout.LayoutParams taLp = new FrameLayout.LayoutParams(dp(12), dp(6));
-        taLp.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-        taLp.rightMargin = dp(14);              // 设计稿箭头 left352（卡宽 378）
-        roundTrialCard.addView(trialArrow, taLp);
-        roundTrialCard.setOnClickListener(v -> showSystemKeyboard());
-        LinearLayout.LayoutParams trialLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
-        trialLp.setMargins(dp(12), dp(8), dp(12), 0);
-        root.addView(roundTrialCard, trialLp);
-
-        // （2026-11-01 客户要求）原来的自绘预览键盘已删除：
-        // 点试用卡直接聚焦隐藏输入框，由系统输入法真正弹出，不再展示假键盘。
-
-        // ---- 浮层（主题 / 布局 / 深浅色 / 操作引导）----
+        // 阶段3 第一步：静态设置区改用 Miuix Compose（标准 HyperOS 风格）。
+        // 气泡浮层 / 操作引导 / 主题取色 / 系统集成仍由 Java 侧负责（buildOverlays / restyleAll）。
+        uiState = new MainSettingsState();
+        uiState.setVersion(appVersion());
+        uiState.setDark(darkMode);
+        uiState.setHaptic(haptic);
+        uiState.setModeName(MODE_NAMES[modeIndex()]);
+        uiState.setModeIndex(roundModeIndex());
+        uiState.setLogo(buildLogo());
+        uiState.setNavGlass(glassNav);
+        uiState.setEnglishSpace(englishSpace);
+        // 2026-12-14 配色方案：Compose 主题色板随所选方案（无色/莫奈/红橙黄绿青蓝紫）
+        uiState.setAppColorIndex(prefsColorApp());
+        // 2026-12-13 关于软件页并入主页（悬浮底栏同级切换），状态与 AboutActivity 同源。
+        aboutState = new com.jhf.jiehuafa.ui.AboutUiState();
+        syncAboutState();
+        composeHome = new ComposeView(this);
+        mountHomeCompose();
         buildOverlays();
+        // 智能联想（A 方案）：首次安装 / 版本升级后首次打开，弹下载引导弹层
+        // （markPrompted 记当前版本后同版本不再弹；深浅色切换重跑 buildRoundUi 时已为 false）
+        if (com.jhf.jiehuafa.association.AssociationPrefs.shouldPromptDownload(this)) {
+            uiState.setModelPromptVisible(true);
+        }
     }
 
     /**
-     * 隐藏的真实输入框（2026-11-01）：点「点击唤起键盘」时聚焦它，系统输入法才会真的弹出。
-     * 1dp×1dp、全透明，不参与视觉，只负责给 InputMethodManager 一个可聚焦的输入目标。
+     * 挂载（或重建）Compose 首页内容。2026-12-13：深浅色切换后由 restyleAll
+     * disposeComposition() 再调本方法整树重建——玻璃采样层 / 弹窗宿主 / shader 全部
+     * 全新创建，绕开主题增量重组中旧渲染状态与新配色混用导致的渲染层闪退。
      */
-    private void addTrialInput(FrameLayout parent) {
-        if (trialInput != null || parent == null) return;
-        EditText et = new EditText(this);
-        et.setBackground(null);
-        et.setAlpha(0f);
-        et.setCursorVisible(false);
-        et.setSingleLine(true);
-        et.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
-        trialInput = et;
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(1), dp(1));
-        lp.gravity = Gravity.BOTTOM | Gravity.LEFT;
-        parent.addView(et, lp);
+    private void mountHomeCompose() {
+        MainSettingsScreenKt.mountMainSettings(
+                composeHome, uiState, aboutState,
+                (idx) -> { applyMode(idx); return Unit.INSTANCE; },
+                // 配色二级页（2026-12-14）：个性化 → 显示 → 配色；写入与整树重建在 ColorActivity
+                () -> { startActivity(new Intent(this, ColorActivity.class)); return Unit.INSTANCE; },
+                (b) -> {
+                    haptic = b;
+                    uiState.setHaptic(b);
+                    savePrefs();
+                    toast(b ? "触感反馈已开启" : "触感反馈已关闭");
+                    return Unit.INSTANCE;
+                },
+                (b) -> {
+                    glassNav = b;
+                    uiState.setNavGlass(b);
+                    savePrefs();
+                    return Unit.INSTANCE;
+                },
+                // 2026-12-17：跳空白笔记页，页面自身进入即聚焦并自动唤起键盘
+                () -> { startActivity(new Intent(this, NoteActivity.class)); return Unit.INSTANCE; },
+                // ---- 关于软件页交互（2026-12-13 自 AboutActivity 移植，底栏同级切换内嵌） ----
+                () -> { openQqGroup(); return Unit.INSTANCE; },
+                () -> { aboutState.openWeb("应用文档", DOC_URL); return Unit.INSTANCE; },
+                () -> { openInBrowser(AUTHOR_URL); return Unit.INSTANCE; },
+                () -> { aboutState.openWeb("HAGo Studio", STUDIO_URL); return Unit.INSTANCE; },
+                () -> { onStudioLongPress(); return Unit.INSTANCE; },
+                () -> { aboutState.openList(ThirdParty.licenses(), "第三方许可清单");
+                        return Unit.INSTANCE; },
+                () -> { aboutState.openList(ThirdParty.components(), "第三方组件");
+                        return Unit.INSTANCE; },
+                () -> { aboutState.openWeb("GitHub", REPO_URL); return Unit.INSTANCE; },
+                // 操作引导（Miuix GlassDialog 玻璃弹窗，2026-12-13 替代旧 Java GuidePanel）：
+                // 第一行「启用」跳系统输入法设置；第二行「切换到」优先弹系统输入法选择器，
+                // 未启用时选择器里没有本输入法，回退跳设置页（沿用旧 showPickerOrSettings 逻辑）。
+                () -> {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    } catch (Throwable ignored) {
+                    }
+                    return Unit.INSTANCE;
+                },
+                () -> { showGuideSwitch(); return Unit.INSTANCE; },
+                () -> { uiState.setGuideVisible(false); return Unit.INSTANCE; },
+                () -> { onModalOverlayVisibility(false); return Unit.INSTANCE; },
+                // 智能联想（A 方案）：功能页入口跳模型管理页
+                () -> { startActivity(new Intent(this, ModelActivity.class)); return Unit.INSTANCE; },
+                // 首次引导「下载启用」：记当前版本已提示 → 关弹层 → 进模型管理页
+                () -> {
+                    com.jhf.jiehuafa.association.AssociationPrefs.markPrompted(this);
+                    uiState.setModelPromptVisible(false);
+                    startActivity(new Intent(this, ModelActivity.class));
+                    return Unit.INSTANCE;
+                },
+                // 首次引导「暂不」/点外部：记当前版本已提示 → 关弹层（同版本不再弹）
+                () -> {
+                    com.jhf.jiehuafa.association.AssociationPrefs.markPrompted(this);
+                    uiState.setModelPromptVisible(false);
+                    return Unit.INSTANCE;
+                },
+                // 2026-12-15 英文单词后补全空格开关：写入 prefs 并同步 uiState
+                (b) -> {
+                    englishSpace = b;
+                    uiState.setEnglishSpace(b);
+                    com.jhf.jiehuafa.association.AssociationPrefs.setEnglishSpaceEnabled(this, b);
+                    toast(b ? "英文单词后补全空格已开启" : "英文单词后补全空格已关闭");
+                    return Unit.INSTANCE;
+                });
     }
 
-    /** 点「点击唤起键盘」：聚焦隐藏输入框并唤起系统输入法（不再用自绘预览键盘）。 */
-    private void showSystemKeyboard() {
-        if (trialInput == null) return;
-        trialInput.setFocusableInTouchMode(true);
-        trialInput.requestFocus();
-        trialInput.post(() -> {
-            InputMethodManager imm =
-                    (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) {
-                imm.showSoftInput(trialInput, InputMethodManager.SHOW_IMPLICIT);
-            }
-        });
+    /** 关于页状态同步（深浅色 / 版本 / logo / 工作室图标），初始与换肤时调用。 */
+    private void syncAboutState() {
+        if (aboutState == null) return;
+        aboutState.setDark(darkMode);
+        aboutState.setAppColorIndex(prefsColorApp());
+        aboutState.setVersion(appVersion());
+        aboutState.setLogo(AppIcon.logo(this, darkMode));
+        // 2026-12-13 作者卡头像（客户提供资源，设计稿 349-172）
+        aboutState.setAvatar(getDrawable(R.drawable.ic_author_avatar));
+        aboutState.setStudio(getDrawable(darkMode
+                ? R.drawable.ic_studio_dark : R.drawable.ic_studio));
+    }
+
+    // ---------- 关于软件页交互（2026-12-13 自 AboutActivity 移植） ----------
+
+    /** 「出品工作室」长按 5 秒 → 进入开发调试页（仅 Gradle 链包含，反射跳转）。 */
+    private void onStudioLongPress() {
+        try {
+            Class<?> cls = Class.forName("com.jhf.jiehuafa.debug.DebugActivity");
+            startActivity(new Intent(this, cls));
+        } catch (ClassNotFoundException e) {
+            Toast.makeText(this, "开发调试页仅 Gradle 构建包含", Toast.LENGTH_SHORT).show();
+        } catch (Throwable e) {
+            ErrorActivity.launch(this, e);
+        }
+    }
+
+    /** 加入 QQ 群：装了 QQ 直接跳 QQ 内加群页，否则用系统浏览器打开群链接。 */
+    private void openQqGroup() {
+        if (isQqInstalled()) {
+            String encoded = android.net.Uri.encode(QQ_GROUP_URL, "UTF-8");
+            Intent deep = new Intent(Intent.ACTION_VIEW,
+                    android.net.Uri.parse("mqqopensdkapi://bizAgent/qm/qr?url=" + encoded));
+            deep.setPackage(QQ_PACKAGE);
+            if (tryStart(deep)) return;
+            Intent https = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(QQ_GROUP_URL));
+            https.setPackage(QQ_PACKAGE);
+            if (tryStart(https)) return;
+        }
+        openInBrowser(QQ_GROUP_URL);
+    }
+
+    /** 系统浏览器打开链接（ACTION_VIEW + BROWSABLE，只命中浏览器类应用）。 */
+    private void openInBrowser(String url) {
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            startActivity(i);
+        } catch (Throwable e) {
+            Toast.makeText(this, "无法打开浏览器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** QQ 是否已安装（Android 11+ 依赖 Manifest 的 <queries> 包可见性声明）。 */
+    private boolean isQqInstalled() {
+        return UiStyle.isPackageInstalled(this, QQ_PACKAGE);
+    }
+
+    private boolean tryStart(Intent intent) {
+        try {
+            startActivity(intent);
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     /** 圆润白卡背景（可指定圆角/颜色）。 */
@@ -588,7 +575,7 @@ public class MainActivity extends Activity {
         value.setTextSize(15);
         value.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         value.setTextColor(0xFF9F9F9F);
-        value.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        value.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         r.addView(value, new LinearLayout.LayoutParams(dp(71),
                 LinearLayout.LayoutParams.MATCH_PARENT));
 
@@ -611,25 +598,11 @@ public class MainActivity extends Activity {
         return tv;
     }
 
-    /** 主题 / 布局 / 深浅色三个气泡浮层 + 引导，统一叠在内容之上。 */
+    /** Compose 首页叠层。气泡浮层与操作引导均已迁为 Miuix 玻璃组件。 */
     private void buildOverlays() {
         wrap = new FrameLayout(this);
-        wrap.addView(scroll, new FrameLayout.LayoutParams(
+        wrap.addView(composeHome, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        buildThemePicker();
-        wrap.addView(pickerLayer, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        buildKbLayoutPicker();
-        wrap.addView(kbPickerLayer, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        buildModePicker();
-        wrap.addView(modePickerLayer, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        guide = new GuidePanel(this);
-        guide.setBackdropSource(scroll);
-        wrap.addView(guide, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        addTrialInput(wrap);
         applyEdgeToEdgeInsets();
         setContentView(wrap);
         restyleAll();
@@ -642,15 +615,9 @@ public class MainActivity extends Activity {
      */
     private void applyEdgeToEdgeInsets() {
         if (Build.VERSION.SDK_INT < 35) return;
-        wrap.setBackgroundColor(cBg);
-        wrap.setOnApplyWindowInsetsListener((v, insets) -> {
-            int top = insets.getInsets(WindowInsets.Type.statusBars()).top;
-            int bottom = insets.getInsets(WindowInsets.Type.navigationBars()).bottom;
-            scroll.setPadding(0, top, 0, bottom);
-            scroll.setClipToPadding(false);
-            return insets;
-        });
-        wrap.requestApplyInsets();
+        // Compose Scaffold/TopAppBar 自行让出状态栏/导航栏 insets（defaultWindowInsetsPadding），
+        // wrap 背景只负责铺满系统栏区域，颜色与 Miuix 页面背景一致（restyleAll 刷新）。
+        wrap.setBackgroundColor(MainSettingsScreenKt.mainBackgroundColor(this, darkMode));
     }
 
     /** 取安装包版本号（关于软件行右侧、关于页都用实际版本，避免写死）。 */
@@ -660,561 +627,15 @@ public class MainActivity extends Activity {
         return "0.0.1";
     }
 
-    /** 勾选图标（15×10 内绘制对勾；原先用文字 ✓，在 10dp 高盒里会被裁成一条细线）。 */
-    private CheckView checkMark() {
-        CheckView v = new CheckView(this);
-        v.setCheckColor(UiStyle.ACCENT);
-        return v;
-    }
-
-    /** 对勾绘制：任意尺寸盒子里都按 15:10 比例居中，线宽随高度走。 */
-    static class CheckView extends View {
-        private int color = 0xFF000000;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Path path = new Path();
-
-        CheckView(Context ctx) {
-            super(ctx);
-        }
-
-        void setCheckColor(int c) {
-            color = c;
-            invalidate();
-        }
-
-        @Override
-        protected void onDraw(Canvas c) {
-            float d = getResources().getDisplayMetrics().density;
-            float w = Math.min(getWidth(), 15f * d);
-            float h = w * 2f / 3f;
-            float x0 = (getWidth() - w) / 2f;
-            float y0 = (getHeight() - h) / 2f;
-            paint.setColor(color);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(h * 0.19f);
-            paint.setStrokeCap(Paint.Cap.ROUND);
-            paint.setStrokeJoin(Paint.Join.ROUND);
-            path.reset();
-            path.moveTo(x0 + w * 0.07f, y0 + h * 0.5f);
-            path.lineTo(x0 + w * 0.36f, y0 + h * 0.87f);
-            path.lineTo(x0 + w * 0.95f, y0 + h * 0.10f);
-            c.drawPath(path, paint);
-        }
-    }
-
-    // ---------- 主题选择浮层（设计稿 1f61f7d2：弹窗式 + 背景模糊） ----------
-
-    /**
-     * 弹出浮层尺寸（2026-12-08）：手机保持贴在值框右侧的小气泡；
-     * 平板 / 宽屏限宽 360dp 并水平居中，不再贴着屏幕右缘。
-     */
-    private void applyPickerMetrics(FrameLayout.LayoutParams lp, int phoneWidth, int phoneRightMargin) {
-        if (isTabletDevice()) {
-            lp.width = Math.min(dp(360),
-                    getResources().getDisplayMetrics().widthPixels - dp(32));
-            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.leftMargin = 0;
-            lp.rightMargin = 0;
-        } else {
-            lp.width = dp(phoneWidth);
-            lp.gravity = Gravity.TOP | Gravity.RIGHT;
-            lp.leftMargin = 0;
-            lp.rightMargin = dp(phoneRightMargin);
-        }
-    }
-
-    private void buildThemePicker() {
-        pickerLayer = new FrameLayout(this);
-        pickerLayer.setVisibility(View.GONE);
-        pickerLayer.setClickable(true);
-        pickerLayer.setOnClickListener(v -> hideThemePicker());
-
-        pickerPanel = new LinearLayout(this);
-        pickerPanel.setOrientation(LinearLayout.VERTICAL);
-        pickerPanel.setClickable(true); // 消费点击，避免穿透到遮罩把自己关掉
-
-        // ---- 头部：「当前主题」+ ✕ ----
-        pickerHeader = new LinearLayout(this);
-        pickerHeader.setOrientation(LinearLayout.HORIZONTAL);
-        pickerHeader.setGravity(Gravity.CENTER_VERTICAL);
-        pickerHeader.setPadding(dp(16), 0, dp(12), 0);
-        pickerHeaderLabel = new TextView(this);
-        pickerHeaderLabel.setText("当前主题");
-        pickerHeaderLabel.setTextSize(18);
-        pickerHeaderLabel.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        // 客户 2026-10-15：弹窗头部文字要垂直居中（高度 MATCH_PARENT，漏了就贴顶）
-        pickerHeaderLabel.setGravity(Gravity.CENTER_VERTICAL);
-        pickerHeader.addView(pickerHeaderLabel, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        pickerClose = new TextView(this);
-        pickerClose.setText("✕");
-        pickerClose.setTextSize(18);
-        pickerClose.setGravity(Gravity.CENTER);
-        pickerClose.setOnClickListener(v -> hideThemePicker());
-        pickerHeader.addView(pickerClose, new LinearLayout.LayoutParams(dp(28), dp(28)));
-        pickerPanel.addView(pickerHeader, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
-
-        // ---- 主题行（每行左侧主题名用其主题色，右端选中打勾） ----
-        for (int idx : PICKER_ORDER) {
-            final String id = THEME_IDS[idx];
-            FrameLayout row = new FrameLayout(this);
-            row.setClickable(true);
-            TextView label = new TextView(this);
-            label.setText(THEME_NAMES[idx]);
-            label.setTextSize(18);
-            label.setGravity(Gravity.CENTER_VERTICAL);
-            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT);
-            llp.gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT;
-            llp.setMargins(dp(16), 0, 0, 0);
-            row.addView(label, llp);
-            CheckView check = checkMark();
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(28), dp(28));
-            clp.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-            clp.setMargins(0, 0, dp(12), 0);
-            row.addView(check, clp);
-            row.setOnClickListener(v -> {
-                themeId = id;
-                savePrefs();
-                hideThemePicker();
-                restyleAll();
-                toast("主题：" + labelOf(id));
-            });
-            pickerRowBoxes.add(row);
-            pickerRowLabels.add(label);
-            pickerRowChecks.add(check);
-            pickerPanel.addView(row, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
-        }
-
-        // 面板靠右贴着值框的位置，纵向对齐「当前主题」条
-        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
-        panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
-        panelLp.setMargins(0, 0, dp(11), 0);
-        applyPickerMetrics(panelLp, 168, 11);
-        pickerLayer.addView(pickerPanel, panelLp);
-    }
-
-    private void showThemePicker() {
-        if (pickerLayer.getVisibility() == View.VISIBLE) {
-            if (TAG_CLOSING.equals(pickerLayer.getTag())) {
-                dismissInstant(pickerLayer);   // 正在收起时再点一次：直接重开，免得像点不动
-            } else {
-                hideThemePicker();
-                return;
-            }
-        }
-        // 面板与「当前主题」条所在位置对齐（滚动后仍然对得上）
-        dismissInstant(kbPickerLayer);
-        dismissInstant(modePickerLayer);
-        int[] bar = new int[2], w = new int[2];
-        themeBar.getLocationInWindow(bar);
-        wrap.getLocationInWindow(w);
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) pickerPanel.getLayoutParams();
-        applyPickerMetrics(lp, 168, 11);
-        lp.topMargin = Math.max(0, bar[1] - w[1]);
-        pickerLayer.removeAllViews();
-
-        ImageView backdrop = new ImageView(this);
-        UiBlur.apply(backdrop, scroll, 0x66000000, cBg);
-        pickerLayer.addView(backdrop, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        pickerLayer.addView(pickerPanel, lp);
-        // 每次弹出都重挑一次颜色：自动主题随壁纸变，列表里的色块也要跟着变
-        restylePicker();
-        pickerIn(pickerLayer, backdrop, pickerPanel);
-    }
-
-    private void hideThemePicker() {
-        pickerOut(pickerLayer);
-    }
-
-    // ---------- 键盘布局选择浮层（与主题浮层同款气泡框，2026-10-28） ----------
-
-    private void buildKbLayoutPicker() {
-        kbPickerLayer = new FrameLayout(this);
-        kbPickerLayer.setVisibility(View.GONE);
-        kbPickerLayer.setClickable(true);
-        kbPickerLayer.setOnClickListener(v -> hideKbLayoutPicker());
-
-        kbPickerPanel = new LinearLayout(this);
-        kbPickerPanel.setOrientation(LinearLayout.VERTICAL);
-        kbPickerPanel.setClickable(true); // 消费点击，避免穿透到遮罩把自己关掉
-
-        // ---- 头部：「键盘布局」+ ✕ ----
-        kbPickerHeader = new LinearLayout(this);
-        kbPickerHeader.setOrientation(LinearLayout.HORIZONTAL);
-        kbPickerHeader.setGravity(Gravity.CENTER_VERTICAL);
-        kbPickerHeader.setPadding(dp(16), 0, dp(12), 0);
-        kbPickerHeaderLabel = new TextView(this);
-        kbPickerHeaderLabel.setText("键盘布局");
-        kbPickerHeaderLabel.setTextSize(18);
-        kbPickerHeaderLabel.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        kbPickerHeaderLabel.setGravity(Gravity.CENTER_VERTICAL);
-        kbPickerHeader.addView(kbPickerHeaderLabel, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        kbPickerClose = new TextView(this);
-        kbPickerClose.setText("✕");
-        kbPickerClose.setTextSize(18);
-        kbPickerClose.setGravity(Gravity.CENTER);
-        kbPickerClose.setOnClickListener(v -> hideKbLayoutPicker());
-        kbPickerHeader.addView(kbPickerClose, new LinearLayout.LayoutParams(dp(28), dp(28)));
-        kbPickerPanel.addView(kbPickerHeader, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
-
-        // ---- 布局行（平铺 / 悬浮 / 分离，顺序见 KB_ORDER，选中打勾） ----
-        for (int i = 0; i < KB_ORDER.length; i++) {
-            final int mode = KB_ORDER[i];
-            FrameLayout row = new FrameLayout(this);
-            row.setClickable(true);
-            TextView label = new TextView(this);
-            label.setText(ChemKeyboardView.LAYOUT_NAMES[mode]);
-            label.setTextSize(18);
-            label.setGravity(Gravity.CENTER_VERTICAL);
-            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT);
-            llp.gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT;
-            llp.setMargins(dp(16), 0, 0, 0);
-            row.addView(label, llp);
-            CheckView check = checkMark();
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(28), dp(28));
-            clp.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-            clp.setMargins(0, 0, dp(12), 0);
-            row.addView(check, clp);
-            row.setOnClickListener(v -> {
-                kbLayout = mode;
-                kbLayoutValue.setText(ChemKeyboardView.LAYOUT_NAMES[mode]);
-                savePrefs();
-                hideKbLayoutPicker();
-                restyleAll();
-                toast("键盘布局：" + ChemKeyboardView.LAYOUT_NAMES[mode]);
-            });
-            kbRowBoxes.add(row);
-            kbRowLabels.add(label);
-            kbRowChecks.add(check);
-            kbPickerPanel.addView(row, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
-        }
-
-        // 面板靠右贴着值框的位置，纵向对齐「键盘布局」卡
-        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
-        panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
-        panelLp.setMargins(0, 0, dp(11), 0);
-        applyPickerMetrics(panelLp, 168, 11);
-        kbPickerLayer.addView(kbPickerPanel, panelLp);
-    }
-
-    private void showKbLayoutPicker() {
-        if (kbPickerLayer.getVisibility() == View.VISIBLE) {
-            if (TAG_CLOSING.equals(kbPickerLayer.getTag())) {
-                dismissInstant(kbPickerLayer);
-            } else {
-                hideKbLayoutPicker();
-                return;
-            }
-        }
-        hideThemePicker();
-        dismissInstant(modePickerLayer);
-        // 面板与「键盘布局」卡所在位置对齐（滚动后仍然对得上）
-        int[] card = new int[2], w = new int[2];
-        kbLayoutCard.getLocationInWindow(card);
-        wrap.getLocationInWindow(w);
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) kbPickerPanel.getLayoutParams();
-        applyPickerMetrics(lp, 168, 11);
-        lp.topMargin = Math.max(0, card[1] - w[1]);
-        kbPickerLayer.removeAllViews();
-
-        ImageView backdrop = new ImageView(this);
-        UiBlur.apply(backdrop, scroll, 0x66000000, cBg);
-        kbPickerLayer.addView(backdrop, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        kbPickerLayer.addView(kbPickerPanel, lp);
-        restyleKbPicker();
-        pickerIn(kbPickerLayer, backdrop, kbPickerPanel);
-    }
-
-    private void hideKbLayoutPicker() {
-        pickerOut(kbPickerLayer);
-    }
-
-    /** 键盘布局浮层配色（与主题浮层同一套规则：头部主题色，选中行填主题色并打勾）。 */
-    private void restyleKbPicker() {
-        if (kbPickerPanel == null) return;
-        int accent = ChemKeyboardView.themeColor(themeId);
-        kbPickerHeader.setBackground(filled(accent, 0));
-        kbPickerHeaderLabel.setTextColor(onAccent(accent));
-        kbPickerClose.setTextColor(onAccent(accent));
-        int stroke = (int) (1.3f * getResources().getDisplayMetrics().density);
-        for (int i = 0; i < kbRowBoxes.size(); i++) {
-            boolean sel = KB_ORDER[i] == kbLayout;
-            GradientDrawable g = new GradientDrawable();
-            g.setCornerRadius(0);
-            g.setColor(sel ? accent : cCard);
-            g.setStroke(stroke, darkMode ? 0x1AFFFFFF : 0x14000000);
-            kbRowBoxes.get(i).setBackground(g);
-            kbRowLabels.get(i).setTextColor(sel ? onAccent(accent) : accent);
-            kbRowChecks.get(i).setCheckColor(sel ? onAccent(accent) : Color.TRANSPARENT);
-        }
-    }
-
-    // ---------- 深浅色选择浮层（与主题/键盘布局同款气泡框，2026-10-28） ----------
-
-    private void buildModePicker() {
-        modePickerLayer = new FrameLayout(this);
-        modePickerLayer.setVisibility(View.GONE);
-        modePickerLayer.setClickable(true);
-        modePickerLayer.setOnClickListener(v -> hideModePicker());
-
-        modePickerPanel = new LinearLayout(this);
-        modePickerPanel.setOrientation(LinearLayout.VERTICAL);
-        modePickerPanel.setClickable(true); // 消费点击，避免穿透到遮罩把自己关掉
-
-        // ---- 头部：「深浅色模式」+ ✕ ----
-        modePickerHeader = new LinearLayout(this);
-        modePickerHeader.setOrientation(LinearLayout.HORIZONTAL);
-        modePickerHeader.setGravity(Gravity.CENTER_VERTICAL);
-        modePickerHeader.setPadding(dp(16), 0, dp(12), 0);
-        modePickerHeaderLabel = new TextView(this);
-        modePickerHeaderLabel.setText("深浅色模式");
-        modePickerHeaderLabel.setTextSize(18);
-        modePickerHeaderLabel.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        modePickerHeaderLabel.setGravity(Gravity.CENTER_VERTICAL);
-        modePickerHeader.addView(modePickerHeaderLabel, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        modePickerClose = new TextView(this);
-        modePickerClose.setText("✕");
-        modePickerClose.setTextSize(18);
-        modePickerClose.setGravity(Gravity.CENTER);
-        modePickerClose.setOnClickListener(v -> hideModePicker());
-        modePickerHeader.addView(modePickerClose, new LinearLayout.LayoutParams(dp(28), dp(28)));
-        modePickerPanel.addView(modePickerHeader, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(48)));
-
-        // ---- 模式行（浅色 / 深色 / 跟随系统，选中打勾） ----
-        for (int i = 0; i < MODE_NAMES.length; i++) {
-            final int idx = i;
-            FrameLayout row = new FrameLayout(this);
-            row.setClickable(true);
-            TextView label = new TextView(this);
-            label.setText(MODE_NAMES[idx]);
-            label.setTextSize(18);
-            label.setGravity(Gravity.CENTER_VERTICAL);
-            FrameLayout.LayoutParams llp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT);
-            llp.gravity = Gravity.CENTER_VERTICAL | Gravity.LEFT;
-            llp.setMargins(dp(16), 0, 0, 0);
-            row.addView(label, llp);
-            CheckView check = checkMark();
-            FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(28), dp(28));
-            clp.gravity = Gravity.CENTER_VERTICAL | Gravity.RIGHT;
-            clp.setMargins(0, 0, dp(12), 0);
-            row.addView(check, clp);
-            row.setOnClickListener(v -> {
-                // 圆润（Figma 131-4550）：0 深色 / 1 浅色 / 2 跟随
-                followSystem = idx == 2;
-                darkMode = idx == 2 ? systemDark() : (idx == 0);
-                savePrefs();
-                hideModePicker();
-                restyleAll();
-                toast(ROUND_MODE_NAMES[idx]);
-            });
-            modeRowBoxes.add(row);
-            modeRowLabels.add(label);
-            modeRowChecks.add(check);
-            modePickerPanel.addView(row, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
-        }
-
-        // 面板靠右贴着值框的位置，纵向对齐「深浅色模式」卡（宽度与其它浮层一致）
-        FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(168), FrameLayout.LayoutParams.WRAP_CONTENT);
-        panelLp.gravity = Gravity.TOP | Gravity.RIGHT;
-        panelLp.setMargins(0, 0, dp(11), 0);
-        applyPickerMetrics(panelLp, 168, 11);
-        modePickerLayer.addView(modePickerPanel, panelLp);
-    }
-
-    private void showModePicker() {
-        if (modePickerLayer.getVisibility() == View.VISIBLE) {
-            if (TAG_CLOSING.equals(modePickerLayer.getTag())) {
-                dismissInstant(modePickerLayer);
-            } else {
-                hideModePicker();
-                return;
-            }
-        }
-        hideThemePicker();
-        dismissInstant(kbPickerLayer);
-        // 面板与「深浅色模式」卡所在位置对齐（滚动后仍然对得上）
-        View anchor = roundModeRow != null ? roundModeRow : modeCard;
-        int[] card = new int[2], w = new int[2];
-        anchor.getLocationInWindow(card);
-        wrap.getLocationInWindow(w);
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) modePickerPanel.getLayoutParams();
-        // 设计稿 131-4550：手机宽 163、右距 15；平板按同一方法限宽居中
-        applyPickerMetrics(lp, 163, 15);
-        lp.topMargin = Math.max(0, card[1] - w[1] - dp(15));
-        modePickerLayer.removeAllViews();
-
-        ImageView backdrop = new ImageView(this);
-        // 设计稿遮罩 #00000080
-        UiBlur.apply(backdrop, scroll, 0x80000000, cBg);
-        modePickerLayer.addView(backdrop, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        modePickerLayer.addView(modePickerPanel, lp);
-        restyleModePicker();
-        pickerIn(modePickerLayer, backdrop, modePickerPanel);
-    }
-
-    private void hideModePicker() {
-        pickerOut(modePickerLayer);
-    }
-
-    // ---------- 气泡浮层显隐过渡（2026-10-29） ----------
-
-    private static final String TAG_CLOSING = "picker-closing";
-
-    /** 淡入：遮罩 0→1 且模糊 0→26，面板下→上位移 + 轻微放大，统一 280ms 缓出曲线。 */
-    private void pickerIn(FrameLayout layer, ImageView backdrop, View panel) {
-        layer.setTag(null);
-        backdrop.animate().cancel();
-        panel.animate().cancel();
-        backdrop.setAlpha(0f);
-        UiBlur.blurIn(backdrop);
-        backdrop.animate().alpha(1f).setDuration(UiBlur.DUR)
-                .setInterpolator(UiBlur.EASE_OUT).start();
-        panel.setAlpha(0f);
-        panel.setTranslationY(dp(10));
-        panel.setScaleX(0.97f);
-        panel.setScaleY(0.97f);
-        panel.animate().alpha(1f).translationY(0f).scaleX(1f).scaleY(1f)
-                .setDuration(UiBlur.DUR).setInterpolator(UiBlur.EASE_OUT).start();
-        layer.setVisibility(View.VISIBLE);
-        // 遮罩压暗时系统栏同步压暗（2026-11-03），顶部/底部不再留两条没变色的带子
-        dimSystemBars();
-    }
-
-    /** 淡出：模糊 26→0、面板下移淡出，动画结束后才 GONE，避免生硬跳变。 */
-    private void pickerOut(FrameLayout layer) {
-        if (layer == null || layer.getVisibility() != View.VISIBLE
-                || TAG_CLOSING.equals(layer.getTag())) return;
-        layer.setTag(TAG_CLOSING);
-        View bd = layer.getChildAt(0);
-        View panel = layer.getChildAt(1);
-        if (panel != null) {
-            panel.animate().alpha(0f).translationY(dp(8)).scaleX(0.98f).scaleY(0.98f)
-                    .setDuration(UiBlur.DUR).setInterpolator(UiBlur.EASE_OUT).start();
-        }
-        if (bd != null) {
-            bd.animate().alpha(0f).setDuration(UiBlur.DUR)
-                    .setInterpolator(UiBlur.EASE_OUT).start();
-            UiBlur.blurOut((ImageView) bd, () -> finishClose(layer, (ImageView) bd));
-        } else {
-            finishClose(layer, null);
-        }
-    }
-
-    private void finishClose(FrameLayout layer, ImageView backdrop) {
-        if (!TAG_CLOSING.equals(layer.getTag())) return;   // 期间又被重新打开
-        layer.setVisibility(View.GONE);
-        layer.setTag(null);
-        if (backdrop != null) backdrop.setImageDrawable(null);
-        // 最后一个浮层收完才恢复系统栏，否则连开另一个浮层时状态栏会闪一下
-        if (!hasVisiblePicker()) restoreSystemBars();
-    }
-
-    /** 是否还有正在显示（含淡出中的）气泡浮层或操作引导。 */
+    /** 是否还有正在显示的模态浮层（现仅 Compose 玻璃引导弹窗）。 */
     private boolean hasVisiblePicker() {
-        return (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE)
-                || (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE)
-                || (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE)
-                || (guide != null && guide.getVisibility() == View.VISIBLE);
+        return uiState != null && uiState.getGuideVisible();
     }
 
     /** 操作引导等全局遮罩显示/收起时，同步系统栏压暗（2026-11-03）。 */
     void onModalOverlayVisibility(boolean visible) {
         if (visible) dimSystemBars();
         else if (!hasVisiblePicker()) restoreSystemBars();
-    }
-
-    /** 打开另一个浮层时把旧的直接收掉，避免两层模糊遮罩叠在一起闪烁。 */
-    private void dismissInstant(FrameLayout layer) {
-        if (layer == null || layer.getVisibility() == View.GONE) return;
-        layer.setTag(null);
-        View bd = layer.getChildAt(0);
-        if (bd != null) {
-            bd.animate().cancel();
-            if (bd instanceof ImageView) ((ImageView) bd).setRenderEffect(null);
-        }
-        View panel = layer.getChildAt(1);
-        if (panel != null) panel.animate().cancel();
-        layer.setVisibility(View.GONE);
-    }
-
-    /** 深浅色浮层配色（与主题/键盘布局浮层同一套规则：头部主题色，选中行填主题色并打勾）。 */
-    private void restyleModePicker() {
-        if (modePickerPanel == null) return;
-        int accent = ChemKeyboardView.themeColor(themeId);
-
-        // 按 Figma 131-4550 / 177-1362：白色（深色 #242424）圆角20小卡、无标题、
-        // 17sp 列表、选中蓝字 + 勾
-        SmoothDrawable g = new SmoothDrawable();
-        g.setColor(darkMode ? 0xFF242424 : 0xFFFFFFFF);
-        g.setCornerRadius(dp(20));
-        modePickerPanel.setBackground(g);
-        modePickerPanel.setElevation(dp(14));    // 设计稿阴影 #00000070
-        modePickerPanel.setPadding(dp(21), dp(17), dp(25), dp(18));
-        modePickerHeader.setVisibility(View.GONE);
-        for (int i = 0; i < modeRowBoxes.size(); i++) {
-            modeRowLabels.get(i).setText(ROUND_MODE_NAMES[i]);
-            boolean sel = i == roundModeIndex();
-            modeRowLabels.get(i).setTextSize(17);
-            modeRowLabels.get(i).setTextColor(sel ? UiStyle.ACCENT : cText);
-            modeRowChecks.get(i).setCheckColor(sel ? UiStyle.ACCENT : Color.TRANSPARENT);
-            modeRowBoxes.get(i).setBackgroundColor(Color.TRANSPARENT);
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams)
-                    modeRowBoxes.get(i).getLayoutParams();
-            lp.height = dp(37);
-            if (i > 0) lp.topMargin = dp(10);
-            modeRowBoxes.get(i).setLayoutParams(lp);
-            FrameLayout.LayoutParams llp = (FrameLayout.LayoutParams)
-                    modeRowLabels.get(i).getLayoutParams();
-            llp.leftMargin = 0;
-            modeRowLabels.get(i).setLayoutParams(llp);
-            FrameLayout.LayoutParams clp = (FrameLayout.LayoutParams)
-                    modeRowChecks.get(i).getLayoutParams();
-            clp.width = dp(15);
-            clp.height = dp(10);
-            clp.rightMargin = dp(-4);     // 设计稿勾 x127..142，内容右缘 138
-            modeRowChecks.get(i).setLayoutParams(clp);
-        }
-    }
-
-    /** 「自动」主题取色可能随壁纸变，每次刷新都重新解析一次。 */
-    private void restylePicker() {
-        if (pickerPanel == null) return;
-        ChemKeyboardView.resolveAutoColors(this);
-        int accent = ChemKeyboardView.themeColor(themeId);
-        pickerHeader.setBackground(filled(accent, 0));
-        pickerHeaderLabel.setTextColor(onAccent(accent));
-        pickerClose.setTextColor(onAccent(accent));
-        int stroke = (int) (1.3f * getResources().getDisplayMetrics().density);
-        for (int i = 0; i < pickerRowBoxes.size(); i++) {
-            String id = THEME_IDS[PICKER_ORDER[i]];
-            int col = ChemKeyboardView.themeColor(id);
-            boolean sel = id.equals(themeId);
-            GradientDrawable g = new GradientDrawable();
-            g.setCornerRadius(0);
-            g.setColor(sel ? col : cCard);
-            // 行之间用浅分隔线，不是主题色描边（设计稿里行是平铺的，只有细分隔）
-            g.setStroke(stroke, darkMode ? 0x1AFFFFFF : 0x14000000);
-            pickerRowBoxes.get(i).setBackground(g);
-            pickerRowLabels.get(i).setTextColor(sel ? onAccent(col) : col);
-            pickerRowChecks.get(i).setCheckColor(sel ? onAccent(col) : Color.TRANSPARENT);
-        }
     }
 
     /** 主题色偏暗用白字，偏亮用深字。 */
@@ -1237,6 +658,22 @@ public class MainActivity extends Activity {
     /** 圆润浮层下标（Figma 131-4550 顺序）：0 深色、1 浅色、2 跟随系统。 */
     private int roundModeIndex() {
         return followSystem ? 2 : (darkMode ? 0 : 1);
+    }
+
+    /**
+     * 应用深浅色模式（Miuix 玻璃下拉浮层选中回调，下标同 ROUND_MODE_NAMES：0 深 / 1 浅 / 2 跟随）。
+     * 取代旧 Java 气泡浮层 buildModePicker 的行点击逻辑：保存偏好 → 全局重刷 → 提示。
+     */
+    private void applyMode(int idx) {
+        followSystem = idx == 2;
+        darkMode = idx == 2 ? systemDark() : (idx == 0);
+        savePrefs();
+        toast(ROUND_MODE_NAMES[idx]);
+        // 2026-12-13 闪退修复：选中瞬间玻璃气泡的离场动画仍在播放、浮层还在采样
+        // pageBackdrop，立即刷新主题会与动画中的渲染状态冲突。延迟到离场动画
+        // （约 300ms）播完后再 restyleAll；主题重建逻辑统一收口在 restyleAll 末尾。
+        if (composeHome != null) composeHome.postDelayed(this::restyleAll, 450);
+        else restyleAll();
     }
 
     /** 平板判定：最小宽度 ≥ 600dp（与输入法侧 JhfImeService.isTablet() 一致）。 */
@@ -1268,6 +705,14 @@ public class MainActivity extends Activity {
 
     /** 主题/深浅变化后统一刷新（避免重建 Activity 造成闪烁）。 */
     private void restyleAll() {
+        // 2026-12-13 闪退修复：记录刷新前的 Compose 主题，深浅色变化时在末尾整树重建
+        final boolean composeDarkBefore = uiState != null && uiState.getDark();
+        // 2026-12-14 配色方案：应用配色变化同样走整树重建（新色板全新玻璃采样层）
+        final int composeColorBefore = uiState != null ? uiState.getAppColorIndex() : 0;
+        // 2026-12-15 兼容性壁纸取色开关会改变莫奈种子来源（官方 dynamic color ↔ 静态取色），
+        // 莫奈方案下色板随之变化，故一并纳入整树重建判据。
+        final boolean composeCompatBefore =
+                com.jhf.jiehuafa.ui.ColorSchemePrefs.compatEnabled(this);
         // 「自动」主题的颜色来自系统壁纸，必须在算 accent 之前重新解析：
         // 否则换过壁纸、或从后台回到前台时（只走 onResume）拿到的还是进程启动时的旧色，
         // 表现就是客户反馈的「壁纸取色没生效」。
@@ -1275,13 +720,25 @@ public class MainActivity extends Activity {
         int accent = ChemKeyboardView.themeColor(themeId);
         restyleColors();
         // 桌面图标同步跟随深浅色（2026-11-07）：状态已正确时内部直接返回，不会反复刷新桌面
-        AppIcon.syncLauncher(this, darkMode);
+        // 【隔离包A 2026-12-13】临时禁用：排查「切换深浅色闪退」是否为 alias 切换杀进程
+        // AppIcon.syncLauncher(this, darkMode);
+        // 阶段3 第一步：同步 Compose 首页状态（静态设置区由 Miuix 渲染）
+        if (uiState != null) {
+            uiState.setDark(darkMode);
+            uiState.setHaptic(haptic);
+            uiState.setModeName(MODE_NAMES[modeIndex()]);
+            uiState.setModeIndex(roundModeIndex());
+            uiState.setLogo(buildLogo());
+        uiState.setNavGlass(glassNav);
+        uiState.setAppColorIndex(prefsColorApp());
+            syncAboutState();
+        }
         if (scroll != null) scroll.setBackgroundColor(cBg);
 
-        // 状态栏与页面背景同色（原来用主题深色，顶部一条青/红条很割裂）
-        // 2026-12-08：API 35+ 配色 API 失效，改由 wrap 背景铺满，低版本仍按原样上色
-        UiStyle.setSystemBarColors(getWindow(), cBg, cBg);
-        if (wrap != null && Build.VERSION.SDK_INT >= 35) wrap.setBackgroundColor(cBg);
+        // 状态栏与页面背景同色；页面背景改取 Miuix 默认背景，与 Compose 页面一致
+        int pageBg = MainSettingsScreenKt.mainBackgroundColor(this, darkMode);
+        UiStyle.setSystemBarColors(getWindow(), pageBg, pageBg);
+        if (wrap != null && Build.VERSION.SDK_INT >= 35) wrap.setBackgroundColor(pageBg);
         applyStatusBarIcons();
         // 导航栏同样跟随页面底色（2026-11-01 沉浸式），避免底部出现系统黑条
         applyNavigationBar();
@@ -1290,9 +747,6 @@ public class MainActivity extends Activity {
         // （浅色卡上是黑字，深色卡上是白字；切完不刷新就变成同色）。
         if (brandTitle != null) brandTitle.setTextColor(cText);
         if (brandSub != null) brandSub.setTextColor(cText);
-        restylePicker();
-        restyleKbPicker();
-        restyleModePicker();
         if (headIcon != null) {
             headIcon.setImageDrawable(buildLogo());
             // 描边色随深浅色刷新（浅 #E7E7E7 / 深 #242424），不重建 View 避免闪烁
@@ -1321,6 +775,16 @@ public class MainActivity extends Activity {
             }
         }
         if (roundAboutValue != null) roundAboutValue.setTextColor(valueColor);
+        if (roundTemplateCard != null) {
+            // 2026-12-12：模板入口卡之前是局部变量、restyleAll 漏刷，深色下仍是白卡+硬编码灰字
+            roundTemplateCard.setBackground(rounded(cCard, dp(22)));
+            for (int i = 0; i < roundTemplateCard.getChildCount(); i++) {
+                View v = roundTemplateCard.getChildAt(i);
+                if (v instanceof TextView) ((TextView) v).setTextColor(cText);
+                if (v instanceof ImageView) ((ImageView) v).setColorFilter(roundArrowColor());
+            }
+        }
+        if (roundTemplateValue != null) roundTemplateValue.setTextColor(valueColor);
         if (roundAppearCard != null) {
             roundAppearCard.setBackground(rounded(cCard, dp(22)));
             for (int i = 0; i < roundAppearCard.getChildCount(); i++) {
@@ -1390,7 +854,27 @@ public class MainActivity extends Activity {
             kbLayoutValue.setBackground(ring(accent, 0));
             kbLayoutValue.setText(ChemKeyboardView.LAYOUT_NAMES[kbLayout]);
         }
-        if (guide != null) guide.refresh(themeId, darkMode);
+        // 操作引导两行完成态同步给 Compose 玻璃抽屉（2026-12-13 迁移）
+        if (uiState != null) {
+            uiState.setGuideEnabled(ImeStatusHelper.isEnabled(this));
+            uiState.setGuideCurrent(ImeStatusHelper.isCurrent(this));
+        }
+        // 2026-12-13 闪退修复：深浅色变化会让 Miuix 玻璃组件（吸顶栏 / 下拉气泡 /
+        // 引导弹窗）在增量重组中复用旧的采样层与渲染状态、混入新配色，触发无 Java
+        // 堆栈的渲染层崩溃。改为清空 ComposeView 整树重挂：玻璃层全部全新创建，
+        // 覆盖气泡动画中切换（applyMode 延迟）、跟随系统（onConfigurationChanged）、
+        // 回前台（onResume）等全部主题切换路径。
+        if (uiState != null && composeHome != null
+                && (composeDarkBefore != darkMode || composeColorBefore != uiState.getAppColorIndex()
+                    || composeCompatBefore
+                        != com.jhf.jiehuafa.ui.ColorSchemePrefs.compatEnabled(this))) {
+            try {
+                composeHome.disposeComposition();
+                mountHomeCompose();
+            } catch (Throwable e) {
+                ErrorActivity.launch(this, e);
+            }
+        }
     }
 
     /** 浅色背景用深色状态栏图标，深色背景用浅色图标（2026-12-08 改走 UiStyle/WindowInsetsController）。 */
@@ -1466,6 +950,8 @@ public class MainActivity extends Activity {
         followSystem = p.getBoolean("follow", false);
         darkMode = followSystem ? systemDark() : p.getBoolean("dark", false);
         haptic = p.getBoolean("haptic", true);
+        glassNav = p.getBoolean("glass_nav", true);
+        englishSpace = p.getBoolean("english_space_after_word", false);
         kbLayout = p.getInt("kb_layout", ChemKeyboardView.LAYOUT_FULL);
         kbMode = p.getInt("kb_mode", ChemKeyboardView.MODE_CHEM);
         // 手机不给手动选布局：横屏自动悬浮、竖屏自动平铺（2026-10-28）
@@ -1481,8 +967,16 @@ public class MainActivity extends Activity {
                 .putBoolean("dark", darkMode)
                 .putBoolean("follow", followSystem)
                 .putBoolean("haptic", haptic)
+                .putBoolean("glass_nav", glassNav)
+                .putBoolean("english_space_after_word", englishSpace)
                 .putInt("kb_layout", kbLayout)
                 .apply();
+    }
+
+    /** 应用配色方案下标（jhf_settings color_app，2026-12-14 配色方案，夹取 0-8）。 */
+    private int prefsColorApp() {
+        int v = getSharedPreferences("jhf_settings", MODE_PRIVATE).getInt("color_app", 0);
+        return Math.max(0, Math.min(8, v));
     }
 
     /** 跟随系统时，系统深浅色一变就刷新；手机旋转后自动布局也要重算（2026-10-28）。 */
@@ -1532,122 +1026,36 @@ public class MainActivity extends Activity {
      * 统一入口 handleBack()：有浮层先关浮层，没有浮层再退出页面。
      */
     @Override
+    @android.annotation.SuppressLint({"MissingSuperCall", "GestureBackNavigation"})
+    // 不调 super：handleBack() 自己决定关浮层还是退出，交给 super 会重复 finish。
+    // 手势返回不派发到 onBackPressed，但 API 33+ 已注册 OnBackInvokedCallback（refreshBackCallback），
+    // 本方法只作为低版本兜底，故无需迁移 OnBackPressedDispatcher。
     public void onBackPressed() {
         handleBack();
     }
 
-    private void setupBackCallback() {
-        if (Build.VERSION.SDK_INT < 33) return;
-        refreshBackCallback();
-    }
-
     /**
-     * 返回回调策略（2026-12-08）：浮层/引导打开时注册动画回调做跟手预览；
-     * 全部关闭后直接注销，不注册任何回调，把返回交还系统，由系统播放原生页面退出预览。
+     * 返回回调策略（2026-12-13 简化）：三套 Java 气泡浮层已删除，跟手预览机制随之退役；
+     * 玻璃引导弹窗 / 深浅色玻璃下拉由 Compose NavigationBackHandler 自行消费返回。
+     * Java 侧不再注册任何回调，把返回交还系统，由系统播放原生页面退出预览；
+     * API 33 以下仍由 onBackPressed → handleBack 兜底。
      */
     private void refreshBackCallback() {
         if (Build.VERSION.SDK_INT < 33) return;
-        boolean hasTarget = hasBackPreviewTarget();
-        if (!hasTarget) {
-            if (backCallback != null) {
-                getOnBackInvokedDispatcher()
-                        .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
-                backCallback = null;
-                backAnimated = false;
-            }
-            return;
-        }
         if (backCallback != null) {
-            if (backAnimated == (Build.VERSION.SDK_INT >= 34)) return;
             getOnBackInvokedDispatcher()
                     .unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallback);
             backCallback = null;
         }
-        if (Build.VERSION.SDK_INT >= 34) {
-            OnBackAnimationCallback cb = new OnBackAnimationCallback() {
-                @Override public void onBackStarted(BackEvent backEvent) { beginBackPreview(); }
-                @Override public void onBackProgressed(BackEvent backEvent) {
-                    updateBackPreview(backEvent.getProgress());
-                }
-                @Override public void onBackCancelled() { cancelBackPreview(); }
-                @Override public void onBackInvoked() { finishBackPreview(); }
-            };
-            backCallback = cb;
-            backAnimated = true;
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
-        } else {
-            OnBackInvokedCallback cb = this::handleBack;
-            backCallback = cb;
-            backAnimated = false;
-            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
-                    OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb);
-        }
-    }
-
-    private boolean hasBackPreviewTarget() {
-        return (guide != null && guide.getVisibility() == View.VISIBLE)
-                || (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE)
-                || (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE)
-                || (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE);
-    }
-
-    private void beginBackPreview() {
-        backPreviewPanel = null;
-        if (guide != null && guide.getVisibility() == View.VISIBLE) {
-            backPreviewPanel = guide;
-        } else if (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE) {
-            backPreviewPanel = pickerPanel;
-        } else if (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE) {
-            backPreviewPanel = kbPickerPanel;
-        } else if (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE) {
-            backPreviewPanel = modePickerPanel;
-        }
-        if (backPreviewPanel != null) backPreviewPanel.animate().cancel();
-    }
-
-    private void updateBackPreview(float progress) {
-        if (backPreviewPanel == null) return;
-        float p = Math.max(0f, Math.min(1f, progress));
-        backPreviewPanel.setTranslationY(dp(48) * p);
-        backPreviewPanel.setAlpha(1f - 0.45f * p);
-    }
-
-    private void cancelBackPreview() {
-        View panel = backPreviewPanel;
-        backPreviewPanel = null;
-        if (panel == null) return;
-        panel.animate().translationY(0f).alpha(1f)
-                .setDuration(220).setInterpolator(UiBlur.EASE_OUT).start();
-    }
-
-    private void finishBackPreview() {
-        View panel = backPreviewPanel;
-        backPreviewPanel = null;
-        if (panel != null) {
-            // 先复位，避免 close 动画从手势位置起跳
-            panel.setTranslationY(0f);
-            panel.setAlpha(1f);
-        }
-        handleBack();
     }
 
     private void handleBack() {
-        // 操作引导盖在最上层，返回先收起引导，再处理浮层与页面（2026-12-08）
-        if (guide != null && guide.getVisibility() == View.VISIBLE) {
-            guide.hide();
-            return;
-        }
-        if (pickerLayer != null && pickerLayer.getVisibility() == View.VISIBLE) {
-            hideThemePicker();
-            return;
-        }
-        if (kbPickerLayer != null && kbPickerLayer.getVisibility() == View.VISIBLE) {
-            hideKbLayoutPicker();
-            return;
-        }
-        if (modePickerLayer != null && modePickerLayer.getVisibility() == View.VISIBLE) {
-            hideModePicker();
+        // 操作引导盖在最上层，返回先收起引导，再处理浮层与页面（2026-12-13 迁移为 Compose 状态）。
+        // API 33+ 玻璃抽屉由 NavigationBackHandler 自行消费返回；这里是低版本兜底
+        // （无 OnBackInvokedDefaultInput 桥接时返回会落到 onBackPressed）。
+        if (uiState != null && uiState.getGuideVisible()) {
+            uiState.setGuideVisible(false);
+            onModalOverlayVisibility(false);
             return;
         }
         finish();
@@ -1655,9 +1063,43 @@ public class MainActivity extends Activity {
 
     /** 未启用 / 未切换到本输入法时自动弹出操作引导（已就绪则不再打扰）。 */
     private void refreshGuide() {
-        if (guide == null) return;
-        if (ImeStatusHelper.isReady(this)) guide.hide();
-        else guide.show();
+        if (uiState == null) return;
+        // 完成态先同步（抽屉打开状态下从系统设置返回时也要刷新两行状态）
+        uiState.setGuideEnabled(ImeStatusHelper.isEnabled(this));
+        uiState.setGuideCurrent(ImeStatusHelper.isCurrent(this));
+        boolean ready = ImeStatusHelper.isReady(this);
+        if (ready) {
+            if (uiState.getGuideVisible()) {
+                uiState.setGuideVisible(false);
+                // 系统栏压暗在抽屉离场动画结束后由 onGuideDismissed 回调恢复
+            }
+        } else if (!uiState.getGuideVisible()) {
+            uiState.setGuideVisible(true);
+            onModalOverlayVisibility(true);
+        }
+    }
+
+    /** 引导第二行「切换到」：优先弹系统输入法选择器；未启用时选择器里没有本输入法，改跳设置页。 */
+    private void showGuideSwitch() {
+        if (!ImeStatusHelper.isEnabled(this)) {
+            try {
+                startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                return;
+            } catch (Throwable ignored) {
+            }
+        }
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm == null) throw new IllegalStateException();
+            imm.showInputMethodPicker();
+        } catch (Throwable e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     // ---------- 控件工厂 ----------
@@ -1758,8 +1200,9 @@ public class MainActivity extends Activity {
             }
             if (animator != null) animator.cancel();
             animator = ValueAnimator.ofFloat(anim, on ? 1f : 0f);
-            animator.setDuration(UiBlur.DUR);
-            animator.setInterpolator(UiBlur.EASE_OUT);
+            animator.setDuration(280);
+            animator.setInterpolator(new android.view.animation.PathInterpolator(
+                    0.16f, 0.84f, 0.22f, 1f));
             animator.addUpdateListener(a -> {
                 anim = (float) a.getAnimatedValue();
                 invalidate();

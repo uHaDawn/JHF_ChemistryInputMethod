@@ -28,6 +28,9 @@ source/keystore/
 /开源前检查清单.md
 /功能更新梳理-*.md
 
+# Miuix 官方文档本地镜像（离线查阅用，不入库）
+/docs/miuix-docs/
+
 # Python 缓存
 __pycache__/
 *.pyc

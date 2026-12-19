@@ -35,6 +35,10 @@ import java.io.OutputStream;
  *              缺常用词）换成 pinyin_dict.txt 生成的 jhf_pinyin 加权词库；资源版本变化时
  *              连同 user/build 一起清掉，强制重新部署编译，否则旧 prism 会被复用、
  *              新词库永远不生效。
+ *   2026-12-12 部署完成后自动删除 rime_shared/cn_dicts（词库源文件，约39MB）：运行时只读
+ *              build/ 里编译好的 *.bin，源文件是冗余副本。每次启动清理一次，老用户升级 APK
+ *              后首次启动即可清掉旧版本遗留的副本；APK assets 里仍保留源文件，供未来重新
+ *              解包+部署使用。
  */
 public final class RimeSetup {
 
@@ -107,6 +111,11 @@ public final class RimeSetup {
         if (!userDir.exists() && !userDir.mkdirs()) return false;
         if (!sharedDir.exists() && !sharedDir.mkdirs()) return false;
 
+        // 2026-12-12：每次启动清理 rime_shared/cn_dicts 里部署后冗余的词库源文件（运行时
+        // 只读 build/*.bin）。放在最前面、版本判断之前，保证老用户升级后首次启动即清掉
+        // 旧副本，即使没触发重新解包也能生效。
+        cleanupDictSources(sharedDir);
+
         File versionFile = new File(sharedDir, "asset_version.txt");
         boolean needExtract = !versionFile.exists()
                 || !ASSET_VERSION.equals(readText(versionFile));
@@ -133,9 +142,11 @@ public final class RimeSetup {
                 Log.e(TAG, "rime deploy failed");
                 return false;
             }
+            cleanupDictSources(sharedDir);   // 重新解包刚复制了 cn_dicts，部署后清掉
         } else if (!engine.createSession()) {
             Log.w(TAG, "session missing, redeploy");
             if (!engine.deploy()) return false;
+            cleanupDictSources(sharedDir);
         }
 
         int idx = Math.max(0, Math.min(SCHEMAS.length - 1, scheme));
@@ -174,6 +185,32 @@ public final class RimeSetup {
         }
         //noinspection ResultOfMethodCallIgnored
         f.delete();
+    }
+
+    /**
+     * 2026-12-12：删除 rime_shared/cn_dicts 下部署后冗余的词库源文件（*.dict.yaml，约39MB）。
+     * 词库已在 deploy 时编译进 rime_user/build/*.bin，运行时只读二进制，源文件不再被读取。
+     * APK assets/rime/cn_dicts 里的源文件保留，作为未来 ASSET_VERSION 变化时重新解包+部署
+     * 的来源。失败不致命（下次启动会重试）。
+     */
+    private static void cleanupDictSources(File sharedDir) {
+        File cnDicts = new File(sharedDir, "cn_dicts");
+        if (!cnDicts.exists()) return;
+        long freed = dirSize(cnDicts);
+        deleteTree(cnDicts);
+        Log.i(TAG, "cleaned redundant rime dict sources (cn_dicts): freed "
+                + (freed / 1024) + " KB");
+    }
+
+    private static long dirSize(File f) {
+        if (f == null || !f.exists()) return 0L;
+        if (f.isFile()) return f.length();
+        long total = 0L;
+        File[] children = f.listFiles();
+        if (children != null) {
+            for (File c : children) total += dirSize(c);
+        }
+        return total;
     }
 
     private static void copyAssetTree(Context ctx, String assetPath, File targetDir)

@@ -1,0 +1,24 @@
+Compose 声明式界面
+
+接化发从 1.1.0 起逐步把图形界面迁移到 Jetpack Compose（Android 端由 Compose
+Multiplatform 的 Android 产物提供），新页面与旧 Java 自绘界面可共存混跑。
+
+· 上游项目：Compose Multiplatform / Jetpack Compose
+  https://github.com/JetBrains/compose-multiplatform
+  https://developer.android.com/jetpack/compose
+· 许可：Apache License 2.0（全文见「第三方许可」中的 Jetpack Compose 条目）
+· 使用方式：
+  1. Gradle 链在 build.gradle 中开启 buildFeatures.compose，由 Miuix 的传递依赖
+     引入 org.jetbrains.compose.foundation 1.13 与相关运行时；
+  2. Java Activity 内创建 ComposeView，setContent { } 挂载 Kotlin Composable 页面，
+     与原有 View 体系互不影响；
+  3. build.cmd 手工链不含 Kotlin/Compose，仅编译既有 Java 代码；Compose 页面只在
+     Gradle 链产物中提供，Java 侧通过反射入口跳转，缺失时给出提示而非崩溃。
+
+· 相关支撑库（均为 Apache License 2.0，随包分发）：
+  Kotlin 标准库 2.5            JetBrains，Compose 与 Miuix 的运行时基础
+  AndroidX Activity 1.10       Google，提供 ComponentActivity 承载 ComposeView
+  AndroidX Navigation Event    Google，玻璃浮层的系统返回事件桥接
+  Material Color Utilities 6.1 Google，Miuix 动态取色的算法实现
+
+本项目仅调用上述库的公开 API，未修改其源码。
